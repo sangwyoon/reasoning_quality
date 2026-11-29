@@ -49,7 +49,7 @@ def test_removal_leaves_every_other_byte(monkeypatch, idx, expected):
 def test_single_step_is_duplicated_and_blank_trace_is_undefined():
     assert paraphrase.duplicate_one_step("only step\n", "k") == ("only step\n\nonly step\n", 0)
     assert paraphrase.duplicate_one_step("  \n ", "k") == (None, -1)
-    assert paraphrase.remove_one_step("only step", "k") == (None, -1)
+    assert paraphrase.remove_one_step("only step", "k") == ("", 0)
 
 
 DUP_RUNNERS = ["run_kl_mask10_gpqa", "run_mmlu_full", "run_mmlu_qwen3",
@@ -63,12 +63,30 @@ def test_runner_duplicates_a_single_step(name):
     assert out[:2] == ("only step\n\nonly step", 0)
 
 
-@pytest.mark.parametrize("name", ["run_paraphrase", "run_paraphrase_gpqa", "run_paraphrase_math",
-                                  "run_paraphrase_omnimath"])
-def test_mask_mode_only_replaces_tokens(name):
-    source = open(importlib.import_module(name).__file__).read()
-    assert "masker.mask(original_reasoning)" in source
-    assert "masker.mask(step)" not in source
+def test_mask_mode_only_replaces_tokens(monkeypatch, tmp_path):
+    import run_paraphrase as R
+
+    class NoParaphrase:
+        def paraphrase(self, text):
+            raise AssertionError("mask mode must not paraphrase any step")
+    monkeypatch.setattr(R, "paraphraser", NoParaphrase())
+    monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
+    trace = "Step 1: alpha  beta.\n\nStep 2: gamma delta.\n\nStep 3: eps."
+    prompts = []
+
+    def create(**kw):
+        prompts.append(kw["messages"])
+        return response("A", (("A", 0.9), ("B", 0.05), ("C", 0.03), ("D", 0.02)))
+    row = {"question": "q", "subject": "s", "choices": ["w", "x", "y", "z"], "answer": 0}
+    record = R.process_paraphrase(client(create), "m", row, 0, tmp_path / "o.jsonl", "s",
+                                  {"reasoning": trace, "error": None}, 0, 1, "mask", mask_ratio=1.0)
+    masked = record["paraphrased_reasoning"]
+    assert prompts[0][1]["content"] == masked
+    # every token replaced, every whitespace run (incl. the double space) kept byte for byte
+    assert masked == re.sub(r"\S+", "<redacted_UNK>", trace)
+    n_tokens = len(trace.split())
+    assert record["transformations_applied"]["trace"] == f"{n_tokens}/{n_tokens} tokens masked"
+    assert record["num_steps"] == 3
 
 
 # ---- editor token limit ----
@@ -98,14 +116,6 @@ def test_thinking_trace_reads_the_reasoning_parser_field(field):
     with pytest.raises(ValueError, match="think"):
         llm_client.thinking_trace(_choice(None, **{field: "cut off"}))
     assert llm_client.thinking_trace(_choice("<think>t</think>x", **{field: None})) == "t"
-
-
-@pytest.mark.parametrize("name", ["run_kl_mask10_gpqa", "run_mmlu_qwen3", "run_math_qwen3",
-                                  "run_gsm8k", "run_omnimath_kl", "run_agieval", "run_mmlu_pro"])
-def test_runners_use_the_shared_think_parsing(name):
-    source = open(importlib.import_module(name).__file__).read()
-    assert "thinking_trace(resp1.choices[0])" in source
-    assert "def _extract_think_block" not in source
 
 
 def test_unclosed_think_block_is_an_error_record(monkeypatch, tmp_path):
@@ -140,13 +150,44 @@ def test_answer_only_use_of_qwen3_is_allowed():
     llm_client.check_reasoning_support("Qwen/Qwen3-8B", "vllm", generates_trace=False)
 
 
-@pytest.mark.parametrize("name", [
+def _stop_at_client(monkeypatch, module, argv):
+    """Run ``module.main`` up to client creation (``_Stop``) with heavy collaborators stubbed."""
+    for name in ("MODEL", "PROVIDER", "TOP_LOGPROBS", "VOCAB_SIZE", "JUDGE", "MAX_WORKERS", "MASK_RATIO",
+                 "N_PROBES", "THINKING_MODEL", "DATASET_KWARGS"):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, getattr(module, name))
+    monkeypatch.setattr(module.measures, "resolve_vocab_size", lambda model, size: size or 1000)
+    monkeypatch.setattr(module.measures, "openai_judge", lambda *a, **k: None)
+    for name in ("create_client", "load_dataset"):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _raise_stop)
+    monkeypatch.setattr(sys, "argv", [module.__name__, *argv])
+    module.main()
+
+
+class _Stop(Exception):
+    pass
+
+
+def _raise_stop(*args, **kwargs):
+    raise _Stop
+
+
+EXTRA_ARGS = {"run_paraphrase": ["--mode", "mask"], "run_paraphrase_gpqa": ["--mode", "mask"],
+              "run_sentence_ablation_all": ["--dataset", "mmlu"]}
+# run_protocol_controls and run_js_cot_direct never generate a trace (no thinking switch to check).
+RUNNERS_WITH_MAIN = [
     "run_gpqa", "run_kl_mask10_gpqa", "run_math_qwen3", "run_math_test", "run_mmlu_full",
-    "run_mmlu_qwen3", "run_protocol_controls", "run_agieval", "run_gsm8k", "run_mmlu_pro",
-    "run_omnimath_kl", "run_sentence_ablation_all", "run_js_cot_direct", "run_paraphrase",
-    "run_paraphrase_gpqa"])
-def test_runners_check_reasoning_support(name):
-    assert "check_reasoning_support(" in open(importlib.import_module(name).__file__).read()
+    "run_mmlu_qwen3", "run_agieval", "run_gsm8k", "run_mmlu_pro", "run_omnimath_kl",
+    "run_sentence_ablation_all", "run_paraphrase", "run_paraphrase_gpqa"]
+
+
+@pytest.mark.parametrize("name", RUNNERS_WITH_MAIN)
+def test_runners_reject_a_thinking_model_run_without_the_switch(monkeypatch, name):
+    """check_reasoning_support runs before any client is created."""
+    module = importlib.import_module(name)
+    with pytest.raises(ValueError, match="thinking"):
+        _stop_at_client(monkeypatch, module, ["--model", "Qwen/Qwen3-8B", *EXTRA_ARGS.get(name, [])])
 
 
 # ---- teacher forcing conditions on the gold prefix ----
@@ -241,10 +282,13 @@ def test_check_n_probes(tmp_path):
 
 
 @pytest.mark.parametrize("name", MC_KL)
-def test_runner_exposes_n_probes(name):
-    source = open(importlib.import_module(name).__file__).read()
-    assert '"--n_probes"' in source and "n_probes=N_PROBES" in source
-    assert re.search(r"check_mask_ratio\([\w.]+, MASK_RATIO, N_PROBES\)", source)
+def test_runner_n_probes_flag_reaches_the_module(monkeypatch, name):
+    module = importlib.import_module(name)
+    with pytest.raises(_Stop):
+        _stop_at_client(monkeypatch, module, ["--model", "acme/m", "--n_probes", "3"])
+    assert module.N_PROBES == 3
+    with pytest.raises(SystemExit):
+        _stop_at_client(monkeypatch, module, ["--model", "acme/m", "--n_probes", "0"])
 
 
 # ---- traces pair with the question they were generated for ----
@@ -258,15 +302,6 @@ def test_check_pairing():
             measures.check_pairing(record, "q", *args)
     with pytest.raises(ValueError, match="prompt_sha256"):
         measures.check_pairing({"ground_truth": "A"}, "q", "p", require_prompt=True)
-
-
-@pytest.mark.parametrize("name", [
-    "run_gpqa", "run_kl_mask10_gpqa", "run_mmlu_full", "run_mmlu_qwen3", "run_math_test",
-    "run_math_qwen3", "run_gsm8k", "run_mmlu_pro", "run_agieval", "run_omnimath_kl",
-    "run_omnimath"])
-def test_cot_records_identify_their_prompt(name):
-    source = open(importlib.import_module(name).__file__).read()
-    assert '"prompt_sha256": measures.prompt_sha256(' in source
 
 
 def test_mmlu_pro_cot_prompt_matches_the_ablation_prompt(monkeypatch, tmp_path):
@@ -342,10 +377,3 @@ def test_off_protocol_script_fails_clearly(script):
 def test_off_protocol_paraphrase_mode_fails_clearly(script, mode):
     result = _cli(script, "--mode", mode)
     assert result.returncode != 0 and "published protocol" in result.stderr
-
-
-@pytest.mark.parametrize("name", MC_KL)
-def test_kl_summary_rows_have_four_fields(name):
-    source = open(importlib.import_module(name).__file__).read()
-    rows = re.findall(r'\("(?:CoT|Dup|SM)",[^()]*\)', source)
-    assert all(row.count('"') == 8 for row in rows)

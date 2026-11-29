@@ -15,6 +15,9 @@ import vllm_server
 
 load_dotenv()
 
+# load_dataset keyword arguments (the pinned revision, set from --dataset-revision)
+DATASET_KWARGS: dict = {}
+
 MODEL = "gpt-4o-mini"
 PROVIDER = "openai"
 TOP_LOGPROBS = 200
@@ -128,6 +131,8 @@ def process_cot(client, row, idx, output_path):
 
     error = None
     error_kind = None
+    gen_choice = None
+    cot_max_tokens = 2048
     reasoning = ""
     generated_answer = ""
     try:
@@ -137,9 +142,11 @@ def process_cot(client, row, idx, output_path):
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=2048,
+            max_tokens=cot_max_tokens,
         )
+        gen_choice = resp1.choices[0]
         reasoning = resp1.choices[0].message.content
+        measures.require_reasoning(reasoning)
 
         resp2 = client.chat.completions.create(
             model=MODEL,
@@ -191,11 +198,12 @@ def process_cot(client, row, idx, output_path):
         "error": error,
         "error_kind": error_kind,
         "reasoning": reasoning,
+        **measures.generation_meta(gen_choice, cot_max_tokens),
     }
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
 
     return record
 
@@ -257,7 +265,7 @@ def process_direct(client, row, idx, output_path):
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
 
     return record
 
@@ -274,7 +282,7 @@ def run_experiment(exp_name):
         mask_ratio=None, n_probes=None, top_logprobs=TOP_LOGPROBS, judge_model=JUDGE_MODEL, vocab_size=VOCAB_SIZE)
 
     print("Loading Omni-MATH dataset...")
-    dataset = load_dataset("KbsdJames/Omni-MATH", split="test")
+    dataset = load_dataset("KbsdJames/Omni-MATH", split="test", **DATASET_KWARGS)
 
     completed_ids = load_completed_ids(output_path)
 
@@ -336,7 +344,11 @@ def main():
                         help="top-k log-probabilities requested per answer position")
     parser.add_argument("--vocab_size", type=int, default=None)
     measures.add_judge_argument(parser)
+    parser.add_argument("--dataset-revision", type=str, default=None,
+                        help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
     args = parser.parse_args()
+    global DATASET_KWARGS
+    DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "KbsdJames/Omni-MATH")
     TOP_LOGPROBS = args.top_logprobs
 
     if args.model:

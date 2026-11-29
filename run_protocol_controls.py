@@ -25,7 +25,7 @@ each condition holds ``dist``, ``logp_gold``, ``info`` (choice_mass_observed,
 n_missing, tail_mass, topk_mass, topk_count, first_token) and ``error``.  A failed condition
 has ``error`` set and no numbers; necessity values that depend on it are null.  The record-level ``error``
 is null only when every condition succeeded; resume re-runs only items whose
-record has a non-null error or is missing.  ``run_config.json`` is written next to
+record has a non-null error or is missing, and refuses a changed ``--seed`` or ``--placeholder``.  ``run_config.json`` is written next to
 the output.
 """
 
@@ -170,7 +170,7 @@ def run(client: Any, model: str, items: Sequence[Dict[str, Any]], out_path: Path
         rec = process_item(client, model, it, seed, top_logprobs, placeholder, vocab_size)
         with write_lock:
             with open(out_path, "a") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.write(measures.dumps_record(rec) + "\n")
         return rec
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -193,6 +193,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                    help="assistant-turn text of the matched_template condition")
     p.add_argument("--vocab_size", type=int, default=None)
     args = p.parse_args(argv)
+    measures.MC_TOP_LOGPROBS = args.top_logprobs  # same global the other runners set (no false cap warning)
     vocab_size = measures.resolve_vocab_size(args.model, args.vocab_size)
 
     from llm_client import check_reasoning_support, create_client
@@ -201,6 +202,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     items = load_items(Path(args.items))
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    resume_config = out_path.parent / "run_config.json"
+    if out_path.exists() and out_path.stat().st_size and resume_config.exists():
+        stored = json.loads(resume_config.read_text())
+        changed = [k for k, v in (("seed", args.seed), ("placeholder", args.placeholder))
+                   if k in stored and stored[k] != v]
+        if changed:
+            p.error(f"resuming with settings that differ from the stored run: {changed}")
     measures.write_run_config(
         out_path, model=args.model, provider=args.provider, items=args.items,
         n_items=len(items), seed=args.seed, top_logprobs=args.top_logprobs,

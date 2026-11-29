@@ -95,7 +95,9 @@ def test_qwen_open_uses_raw_empty_think_for_every_position(monkeypatch):
 def test_audit_rejects_unsupported_evidence_and_checks_schema():
     bad = dict(leakage=True, category='explicit_choice', evidence=['invented'], explanation='disclosed')
     result = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, audit=lambda _: json.dumps(bad))
-    assert 'verbatim' in result['step_errors']['leakage_audit'] and 'leakage' not in result
+    # Fix pass B: a well-formed verdict with unverifiable quotes is kept, flagged unverified.
+    assert 'leakage_audit' not in result['step_errors']
+    assert result['leakage_audit']['evidence_verified'] is False and result['leakage'] is True
     bad['evidence'] = []
     result = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, audit=lambda _: json.dumps(bad))
     assert 'inconsistent' in result['step_errors']['leakage_audit']
@@ -324,11 +326,11 @@ def test_converter_without_validation_draw_writes_no_prediction_table(tmp_path):
     assert (out/'items.csv').exists() and not (out/'predictive_value.csv').exists()
 
 
-def test_single_step_trace_marks_last_step_and_sm_undefined():
+def test_single_step_trace_evaluates_last_step_and_sm():
     result = pp.run_item(item(reasoning='only one step here'), mc_evaluator(), seed=1, n_probes=1)
-    assert result['n_steps'] == 1 and result['last_step_defined'] is False
-    assert result['necessity_without_last_step'] is None and result['last_step_measurement'] is None
-    assert result['structural']['sm'] == {'defined': False}
+    assert result['n_steps'] == 1 and result['last_step_defined'] is True
+    assert result['necessity_without_last_step'] is not None and result['last_step_measurement'] is not None
+    assert result['structural']['sm']['defined'] is True
     assert result['structural']['dup']['defined'] is True
     multi = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1)
     assert multi['last_step_defined'] is True and multi['structural']['sm']['defined'] is True
@@ -340,12 +342,12 @@ def test_diagnostics_report_single_step_items_separately():
     multi = stored(pp.run_item(item(question_id='002'), mc_evaluator(), seed=1, n_probes=1))
     last = last_step_summary([single, multi])
     pooled = next(r for r in last if r['scope'] == 'pooled_model_items')
-    assert pooled['n_single_step'] == 1 and pooled['n_paired'] == 1 and pooled['n_model_items'] == 2
+    assert pooled['n_single_step'] == 1 and pooled['n_paired'] == 2 and pooled['n_model_items'] == 2
     structural = structural_summary([single, multi])
-    assert structural['n_single_step'] == {'sm': 1, 'dup': 0}
+    assert structural['n_single_step'] == {'sm': 1, 'dup': 1}
     pooled = {r['condition']: r['n_paired'] for r in structural['summaries']
               if r['scope'] == 'pooled_model_items'}
-    assert pooled == {'sm': 1, 'dup': 2}
+    assert pooled == {'sm': 2, 'dup': 2}
 
 
 def test_empty_message_exception_is_still_an_error():
@@ -405,7 +407,7 @@ def test_open_ended_generation_failure_in_meaning_breaking_edit_is_not_silent_no
     assert predictions.empty and len(report['validation_edit_failures']) == 1
 
 
-def test_intervention_delete_flags_emptied_traces_and_excludes_them():
+def test_intervention_delete_flags_emptied_traces_and_retains_them():
     record = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor, n_validation_edits=2)
     record['validation_edits'][0]['delete_empties_trace'] = True
     record['validation_edits'][0]['edit_fraction'] = 1.0
@@ -414,7 +416,7 @@ def test_intervention_delete_flags_emptied_traces_and_excludes_them():
     tables = evaluation_records.intervention_tables([record])
     row = tables['delete'].iloc[0]
     assert row['delete_empties_trace'] and row['n_delete_empties_trace'] == 1
-    assert row['robustness'] == pytest.approx(-record['validation_edits'][1]['delete']['js'])
+    assert row['robustness'] == pytest.approx(-sum(e['delete']['js'] for e in record['validation_edits'])/2)
     assert tables['paraphrase'].iloc[0]['n_full_edit_draws'] == 1
     assert 'delete_empties_trace' not in tables['paraphrase'].columns
 

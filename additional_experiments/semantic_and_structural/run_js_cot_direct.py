@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, check_reasoning_support, require_prefix_continuation
+import cot_records
 import measures
 import vllm_server
 
@@ -79,23 +80,16 @@ def load_completed_ids(output_path: Path) -> set:
 def load_cot_results(model_tag):
     path = Path("results") / f"exp1_cot_math_t_{model_tag}" / "math_test.jsonl"
     m = {}
-    if path.exists():
-        with open(path) as f:
-            for line in f:
-                r = json.loads(line)
-                m[r["question_id"]] = r
+    for record in measures.read_jsonl(path, missing_ok=True):
+        cot_records.add_cot_record(m, record)
     return m
 
 
 def extract_distribution(logprobs_content):
+    """Top-k distribution of the first position; duplicate token text raises (final rejection)."""
     if not logprobs_content:
         raise ValueError("empty logprobs content")
-    dist, mass = {}, 0.0
-    for top_lp in logprobs_content[0].top_logprobs:
-        p = math.exp(top_lp.logprob)
-        dist[top_lp.token] = p
-        mass += p
-    return dist, mass
+    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE, TOP_LOGPROBS)
 
 
 def kl_onehot(correct_token, dist, mass):
@@ -160,7 +154,7 @@ def process_item(client, row, idx, output_path, cot_rec):
         record.update({k: None for k in ITEM_METRIC_KEYS})
         with write_lock:
             with open(output_path, "a") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.write(measures.dumps_record(record) + "\n")
         return record
 
 
@@ -224,7 +218,7 @@ def _compute_item(client, row, idx, output_path, cot_rec):
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -270,10 +264,14 @@ def main():
     data = load_data()
     completed = load_completed_ids(output_path)
 
+    # Items whose CoT record is missing, an error or empty are counted; a retryable one makes the
+    # run exit nonzero (a final CoT rejection does not).
+    measures.report_cot_skips([f"math_t_{i}" for i in range(len(data)) if f"math_t_{i}" not in completed],
+                              cot_map)
     pending = []
     for idx, row in enumerate(data):
         qid = f"math_t_{idx}"
-        if qid in completed or qid not in cot_map:
+        if qid in completed or measures.classify_cot_record(cot_map.get(qid)) is not None:
             continue
         pending.append((idx, row, cot_map[qid]))
 
@@ -282,6 +280,7 @@ def main():
 
     if not pending:
         print("All done.")
+        measures.exit_on_failures([])
         return
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
@@ -290,12 +289,7 @@ def main():
         failed = measures.drain_futures(futures, "JS_cd")
 
     # Summary
-    records = []
-    with open(output_path) as f:
-        for line in f:
-            r = json.loads(line)
-            if r.get("error") is None:
-                records.append(r)
+    records = [r for r in measures.read_jsonl(output_path) if r.get("error") is None]
     if records:
         n = len(records)
         correct = [r for r in records if r["is_cot_correct"]]

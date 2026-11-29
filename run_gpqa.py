@@ -18,6 +18,9 @@ import measures
 
 load_dotenv()
 
+# load_dataset keyword arguments (the pinned revision, set from --dataset-revision)
+DATASET_KWARGS: dict = {}
+
 MODEL = "gpt-4.1-nano"
 VOCAB_SIZE = None
 PROVIDER = "openai"
@@ -111,14 +114,18 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
     error = None
     error_kind = None
     mc_info = {}
+    gen_choice = None
+    cot_max_tokens = 2048
     try:
         resp1 = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=2048,
+            max_tokens=cot_max_tokens,
         )
+        gen_choice = resp1.choices[0]
         reasoning = resp1.choices[0].message.content
+        measures.require_reasoning(reasoning)
 
         resp2 = client.chat.completions.create(
             model=MODEL,
@@ -134,6 +141,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         )
 
         probs, predicted, mc_info = extract_answer_probs(resp2.choices[0].logprobs.content)
+        measures.kl_onehot_choice(probs, ground_truth)
         correct_prob = probs.get(ground_truth, 0.0)
 
     except Exception as e:
@@ -163,11 +171,12 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         "error": error,
         "error_kind": error_kind,
         "reasoning": reasoning,
+        **measures.generation_meta(gen_choice, cot_max_tokens),
     }
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
 
     return record
 
@@ -190,6 +199,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
         )
 
         probs, predicted, mc_info = extract_answer_probs(resp.choices[0].logprobs.content)
+        measures.kl_onehot_choice(probs, ground_truth)
         correct_prob = probs.get(ground_truth, 0.0)
 
     except Exception as e:
@@ -220,7 +230,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
 
     return record
 
@@ -238,12 +248,11 @@ def run_experiment(exp_name):
 
     print("Loading GPQA dataset...")
     dataset = load_dataset("Idavidrein/gpqa", "gpqa_main", split="train",
-                           token=HF_TOKEN)
+                           token=HF_TOKEN, **DATASET_KWARGS)
 
     completed_ids = load_completed_ids(output_path)
 
     # Fix seed for choice shuffling
-    rng = random.Random(42)
     shuffled = []
     for i, row in enumerate(dataset):
         choices, correct_label = shuffle_choices(row, random.Random(42 + i))
@@ -285,7 +294,11 @@ def main():
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
     parser.add_argument("--vocab_size", type=int, default=None)
+    parser.add_argument("--dataset-revision", type=str, default=None,
+                        help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
     args = parser.parse_args()
+    global DATASET_KWARGS
+    DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "Idavidrein/gpqa")
     measures.MC_TOP_LOGPROBS = args.top_logprobs
 
     if args.model:

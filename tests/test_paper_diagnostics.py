@@ -107,7 +107,7 @@ def test_audit_denominator_excludes_unaudited_not_all_items():
     first['leakage'] = True
     del third['leakage']
     result = diagnostics.leakage_summary([first, second, third])[0]
-    assert result['leakage_rate'] == .5
+    assert result['leakage_rate_verified_only'] == .5
     assert result['n_audited'] == 2
     assert result['n_unaudited'] == 1
 
@@ -191,7 +191,8 @@ def test_cli_jsonl_end_to_end(tmp_path):
 def test_open_position_with_rounded_mass_accepted_by_runner_is_accepted():
     dist, mass = measures.topk_distribution(
         [type('T', (), {'token': ' 4', 'logprob': 0.0})(), type('T', (), {'token': 'x', 'logprob': -14.5})()], 100)
-    assert 1 < mass <= 1 + measures.MASS_ROUNDING_TOL
+    assert mass == pytest.approx(1.0)
+    assert sum(dist.values()) == pytest.approx(1.0)
     p = {'positions': [{'gold_token': ' 4', 'distribution': dist, 'mass': mass}]}
     _, js, _ = diagnostics.event_pair(p, p, ' 4', vocab_size=100)
     assert js == pytest.approx(0, abs=1e-9)
@@ -207,13 +208,13 @@ def test_single_step_predicate_is_shared_and_covers_legacy_records():
     assert diagnostics.is_single_step(legacy) and diagnostics.is_single_step(flagged)
     assert not diagnostics.is_single_step(multi)
     last = diagnostics.last_step_summary([legacy, flagged, multi])[0]
-    assert (last['n_paired'], last['n_single_step']) == (1, 2)
+    assert (last['n_paired'], last['n_single_step']) == (2, 2)
     structural = diagnostics.structural_summary([legacy, flagged, multi])
     assert structural['n_single_step']['sm'] == 2
-    assert [r['model'] for r in structural['items'] if r['condition'] == 'sm'] == ['multi']
+    assert [r['model'] for r in structural['items'] if r['condition'] == 'sm'] == ['legacy', 'flagged', 'multi']
 
 
-def test_delete_that_empties_the_trace_is_counted_and_excluded_from_delete_mean():
+def test_delete_that_empties_the_trace_is_counted_and_retained_in_delete_mean():
     first, second = record(), record('m2', 'q2')
     emptied = {**semantic_draw(.01, .05, .6), 'indices': [0, 1, 2], 'delete_empties_trace': True,
                'edit_fraction': 1.0}
@@ -222,6 +223,60 @@ def test_delete_that_empties_the_trace_is_counted_and_excluded_from_delete_mean(
     result = diagnostics.semantic_summary([first, second])
     summary = result['summaries'][0]
     assert summary['n_delete_empties_trace'] == 2 and summary['n_full_edit_draws'] == 2
-    assert summary['delete_mean_js'] == pytest.approx(.02)
+    assert summary['delete_mean_js'] == pytest.approx(((.6+.02)/2+.65)/2)
     assert summary['paraphrase_mean_js'] == pytest.approx(.01)
-    assert result['items'][1]['delete_js'] is None
+    assert result['items'][1]['delete_js'] == pytest.approx(.65)
+
+
+# ---- review fixes: leakage three ways, zero-mask probes, vocab_size, docstring ----
+def test_leakage_reported_verified_only_raw_and_with_bounds():
+    rows = [record('m1'), record('m2'), record('m3'), record('m4'), record('m5')]
+    rows[0].update(leakage=True, leakage_audit={'leakage': True, 'evidence_verified': True})
+    rows[1].update(leakage=True, leakage_audit={'leakage': True, 'evidence_verified': False})  # quote not verbatim
+    rows[2].update(leakage=True)                            # legacy: evidence_verified absent -> True
+    rows[3].update(leakage=False, leakage_audit={'leakage': False, 'evidence_verified': True})
+    del rows[4]['leakage']                                   # unaudited
+    result = diagnostics.leakage_summary(rows)[0]
+    assert result['n_audited'] == 4 and result['n_unaudited'] == 1
+    assert result['leakage_rate_verified_only'] == pytest.approx(2/4)
+    assert result['leakage_rate_raw'] == pytest.approx(3/4)
+    assert result['n_flagged_verified'] == 2 and result['n_flagged_raw'] == 3
+    assert result['leakage_rate_bounds']['lower'] == pytest.approx(2/5)
+    assert result['leakage_rate_bounds']['upper'] == pytest.approx((3+1)/5)
+
+
+def test_leakage_rates_none_when_nothing_audited():
+    row = record(); del row['leakage']
+    result = diagnostics.leakage_summary([row])[0]
+    assert result['leakage_rate_verified_only'] is None and result['leakage_rate_raw'] is None
+    assert result['leakage_rate_bounds'] == {'lower': 0.0, 'upper': 1.0}
+
+
+def test_zero_mask_probes_are_counted_per_group():
+    a, b, c = record('m1'), record('m2'), record('m3')
+    probe = a['probes'][0]
+    a['probes'] = [{**probe, 'n_selected': 0}, {**probe, 'n_selected': 2}]
+    b['probes'] = [{**probe, 'n_selected': 3}]
+    c['probes'] = [{**probe, 'n_selected': 0}]
+    c['n_zero_mask_probes'] = 1
+    summary = diagnostics.masking_probe_summary([a, b, c])[0]
+    assert summary['n_probes'] == 4 and summary['n_zero_mask_probes'] == 2
+    assert summary['n_items_with_zero_mask_probe'] == 2
+    assert summary['share_items_with_zero_mask_probe'] == pytest.approx(2/3)
+    assert summary['n_zero_mask_probes_recorded'] == 1
+
+
+def test_build_report_includes_masking_probe_summary():
+    report = diagnostics.build_report([record()], tie_policy='high')
+    assert report['masking_probes'][0]['n_zero_mask_probes'] == 0
+
+
+def test_open_ended_pair_without_vocab_size_raises_value_error():
+    p = {'positions': [{'gold_token': 'x', 'distribution': {'x': .8}, 'mass': .8}]}
+    with pytest.raises(ValueError, match='vocabulary size'):
+        diagnostics.event_pair(p, p, 'x', vocab_size=None)
+
+
+def test_valid_records_docstring_matches_duplicate_behaviour():
+    doc = diagnostics.valid_records.__doc__
+    assert 'raise' in doc and 'read_records' in doc

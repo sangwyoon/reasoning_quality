@@ -17,11 +17,14 @@ from dotenv import load_dotenv
 from datasets import load_dataset
 
 from llm_client import reasoning_protocol, create_client, make_model_tag, thinking_trace, check_reasoning_support
-from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
 
 import measures
 
 load_dotenv()
+
+# load_dataset keyword arguments (the pinned revision, set from --dataset-revision)
+DATASET_KWARGS: dict = {}
 
 MODEL = "Qwen/Qwen3-1.7B"
 VOCAB_SIZE = None
@@ -164,6 +167,8 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
     error = None
     error_kind = None
     mc_info = {}
+    gen_choice = None
+    cot_max_tokens = 8192
     try:
         # Step 1: Generate reasoning
         eb1 = _extra_body(enable_thinking=True)
@@ -172,9 +177,11 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
             kwargs1["extra_body"] = eb1
         resp1 = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}],
-            temperature=0, max_tokens=8192, **kwargs1)
+            temperature=0, max_tokens=cot_max_tokens, **kwargs1)
+        gen_choice = resp1.choices[0]
         raw_response = resp1.choices[0].message.content
         reasoning = thinking_trace(resp1.choices[0]) if THINKING_MODEL else raw_response
+        measures.require_reasoning(reasoning)
 
         # Step 2: Extract answer with thinking off
         eb2 = _extra_body(enable_thinking=False)
@@ -189,6 +196,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
             ], temperature=0, max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS, **kwargs2)
 
         probs, predicted, mc_info = extract_abcd(resp2.choices[0].logprobs.content)
+        measures.kl_onehot_choice(probs, ground_truth)
         correct_prob = probs.get(ground_truth, 0.0)
 
     except Exception as e:
@@ -217,11 +225,12 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         "error": error,
         "error_kind": error_kind,
         "reasoning": reasoning,
+        **measures.generation_meta(gen_choice, cot_max_tokens),
     }
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -244,6 +253,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
             temperature=0, max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS, **kwargs)
 
         probs, predicted, mc_info = extract_abcd(resp.choices[0].logprobs.content)
+        measures.kl_onehot_choice(probs, ground_truth)
         correct_prob = probs.get(ground_truth, 0.0)
 
     except Exception as e:
@@ -273,7 +283,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -290,7 +300,7 @@ def write_error_record(output_path, question_id, ground_truth, condition, error=
     record.update({k: None for k in KL_METRIC_KEYS})
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -304,6 +314,11 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
     reasoning = cot_rec.get("reasoning", "")
     if cot_rec.get("error") is not None or not reasoning:
         return None
+    mismatch = measures.pairing_failure(cot_rec, question_id, prompt, ground_truth)
+    if mismatch is not None:
+        print(f"[ERROR] {question_id}: {mismatch}", file=sys.stderr)
+        return write_error_record(output_path, question_id, ground_truth, None,
+                                  measures.describe_exception(mismatch), cause=mismatch)
 
     cot_original = reasoning
     dup_original, _ = duplicate_step(reasoning, f"{seed_base}_dup")
@@ -342,8 +357,8 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
 
     def compute(o, m):
         keys = measures.probe_keys(m, N_PROBES)
-        return (kl_onehot(ground_truth, dists[o]),
-                sum(kl_onehot(ground_truth, dists[k]) for k in keys) / len(keys),
+        return (measures.mean_reference_nll([dists[o][ground_truth]], require_positive=o == "cot"),
+                measures.mean_reference_nll([dists[k][ground_truth] for k in keys], require_positive=False),
                 sum(js_div(dists[o], dists[k]) for k in keys) / len(keys))
 
     try:
@@ -369,10 +384,13 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
         "dup_defined": dup_original is not None, "sm_defined": sm_original is not None,
+        **sm_trace_fields(reasoning),
         **measures.probe_agreement(
             infos["cot"]["predicted"],
             [infos[k]["predicted"] for k in measures.probe_keys("cot_m", N_PROBES)]),
         "answer_distributions": dists,
+        "reference_probability_status": {key: measures.reference_probability_status([dist[ground_truth]])
+                                         for key, dist in dists.items()},
         "vocab_size": VOCAB_SIZE,
         "choice_mass_observed": {k: v["choice_mass_observed"] for k, v in infos.items()},
         "tail_mass": {k: v["tail_mass"] for k, v in infos.items()},
@@ -383,7 +401,7 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
 
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -402,7 +420,11 @@ def main():
     parser.add_argument("--vocab_size", type=int, default=None)
     parser.add_argument("--n_probes", type=int, default=1,
                         help="mask probes per trace in the KL phase")
+    parser.add_argument("--dataset-revision", type=str, default=None,
+                        help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
     args = parser.parse_args()
+    global DATASET_KWARGS
+    DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "Idavidrein/gpqa")
     if args.n_probes < 1:
         parser.error("--n_probes must be at least 1")
     global N_PROBES
@@ -429,7 +451,7 @@ def main():
     client = create_client(PROVIDER)
 
     print("Loading GPQA dataset...")
-    dataset = load_dataset("Idavidrein/gpqa", "gpqa_main", split="train", token=HF_TOKEN)
+    dataset = load_dataset("Idavidrein/gpqa", "gpqa_main", split="train", token=HF_TOKEN, **DATASET_KWARGS)
     data = list(dataset)
 
     shuffled = []
@@ -484,11 +506,7 @@ def main():
             print("CoT results not found.")
             measures.exit_on_failures(failed)
             raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
-        cot_map = {}
-        with open(cot_path) as f:
-            for line in f:
-                r = json.loads(line)
-                cot_map[r["question_id"]] = r
+        cot_map = {r["question_id"]: r for r in measures.read_jsonl(cot_path)}
 
         kl_dir = Path("results") / f"kl_mask10_gpqa_{model_tag}"
         kl_dir.mkdir(parents=True, exist_ok=True)
@@ -499,6 +517,7 @@ def main():
             reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="gpqa", phase="kl", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=N_PROBES, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(kl_path)
+        measures.report_cot_skips([f"gpqa_{i}" for i, *_ in shuffled if f"gpqa_{i}" not in completed], cot_map)
         pending = [(i, r, ch, gt, cot_map[f"gpqa_{i}"]) for i, r, ch, gt in shuffled
                     if f"gpqa_{i}" not in completed and f"gpqa_{i}" in cot_map]
         print(f"Phase 3: KL/JS (model: {MODEL}, pending: {len(pending)})")
@@ -508,28 +527,15 @@ def main():
                            for idx, row, ch, gt, cot in pending}
                 failed += measures.drain_futures(futures, "KL_m10")
 
-        records = []
-        with open(kl_path) as f:
-            for line in f:
-                records.append(json.loads(line))
+        records = measures.read_jsonl(kl_path, missing_ok=True)
         records = [r for r in records if r.get("error") is None]
         if records:
             n = len(records)
             print(f"\n{'='*70}")
             print(f"Results (model: {MODEL}, n={n}, GPQA)")
             print(f"{'='*70}")
-            for label, oh, ohm, js in [
-                ("CoT", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm"),
-                ("Dup", "kl_oh_dup", "kl_oh_dup_m", "js_dup_dupm"),
-                ("SM", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm"),
-            ]:
-                rs = [r for r in records if r[oh] is not None]
-                if not rs:
-                    continue
-                o = sum(r[oh] for r in rs) / len(rs)
-                m = sum(r[ohm] for r in rs) / len(rs)
-                j = sum(r[js] for r in rs) / len(rs)
-                print(f"  {label:<4}: KL(oh∥orig)={o:.4f}  KL(oh∥masked)={m:.4f}  Δ={m-o:+.4f}  JS={j:.4f}")
+            measures.print_paired_metric_summary(records)
+
 
     measures.exit_on_failures(failed)
 

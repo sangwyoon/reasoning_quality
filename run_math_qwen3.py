@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 from llm_client import reasoning_protocol, create_client, make_model_tag, get_tokenizer, thinking_trace, thinking_kwargs, check_reasoning_support, require_prefix_continuation, raw_teacher_force_step
-from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
 
 import measures
 import vllm_server
@@ -71,7 +71,7 @@ def extract_boxed_answer(solution):
 def extract_distribution(logprobs_content):
     if not logprobs_content:
         raise ValueError("empty logprobs content")
-    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE)
+    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE, TOP_LOGPROBS)
 
 
 def kl_onehot(correct_token, dist, mass):
@@ -81,21 +81,6 @@ def kl_onehot(correct_token, dist, mass):
 def js_div(dist_p, mass_p, dist_q, mass_q):
     """Full JS over the vocabulary, including the residual-vocabulary term."""
     return measures.js_open_ended(dist_p, mass_p, dist_q, mass_q, VOCAB_SIZE)
-
-
-IM_START = "<|im_start|>"
-IM_END = "<|im_end|>"
-
-
-THINK_BLOCK = "<think>\n\n</think>\n\n"
-
-
-def _build_raw_prompt(messages, assistant_prefix=""):
-    parts = []
-    for msg in messages:
-        parts.append(f"{IM_START}{msg['role']}\n{msg['content']}{IM_END}\n")
-    parts.append(f"{IM_START}assistant\n{THINK_BLOCK}{assistant_prefix}")
-    return "".join(parts)
 
 
 def teacher_force(client, messages, correct_answer):
@@ -176,6 +161,8 @@ def process_cot(client, row, idx, output_path):
 
     error = None
     error_kind = None
+    gen_choice = None
+    cot_max_tokens = 8192
     try:
         prompt = COT_TEMPLATE.format(problem=problem)
         eb1 = _extra_body(enable_thinking=True)
@@ -184,9 +171,11 @@ def process_cot(client, row, idx, output_path):
             kwargs1["extra_body"] = eb1
         resp1 = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}],
-            temperature=0, max_tokens=8192, **kwargs1)
+            temperature=0, max_tokens=cot_max_tokens, **kwargs1)
+        gen_choice = resp1.choices[0]
         raw = resp1.choices[0].message.content
         reasoning = thinking_trace(resp1.choices[0]) if THINKING_MODEL else raw
+        measures.require_reasoning(reasoning)
 
         resp2 = client.chat.completions.create(
             model=MODEL, messages=[
@@ -234,10 +223,11 @@ def process_cot(client, row, idx, output_path):
         "is_correct": is_correct, "is_correct_method": is_correct_method, "error": error, "error_kind": error_kind,
         "generated_prob": generated_prob,
         "correct_prob": correct_prob, "correct_tail_mass": correct_tail_mass, "reasoning": reasoning,
+        **measures.generation_meta(gen_choice, cot_max_tokens),
     }
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -287,7 +277,7 @@ def process_direct(client, row, idx, output_path):
     }
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -299,7 +289,7 @@ def write_error_record(output_path, question_id, correct_answer, exc, metric_key
     record.update({k: None for k in metric_keys})
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -318,6 +308,10 @@ def process_kl(client, row, idx, output_path, cot_rec):
     reasoning = cot_rec.get("reasoning", "")
     if cot_rec.get("error") is not None or not reasoning:
         return None
+    mismatch = measures.pairing_failure(
+        cot_rec, question_id, COT_TEMPLATE.format(problem=row["problem"]), correct_answer)
+    if mismatch is not None:
+        return write_error_record(output_path, question_id, correct_answer, mismatch, KL_METRIC_KEYS)
 
     prompt = COT_TEMPLATE.format(problem=row["problem"])
     seed_base = f"{SEED}_{question_id}"
@@ -349,19 +343,18 @@ def process_kl(client, row, idx, output_path, cot_rec):
         return write_error_record(output_path, question_id, correct_answer,
                                   ValueError("no teacher-forcing tokens"), KL_METRIC_KEYS)
 
-    def compute(o, m):
-        kl_o, kl_m, js_vals = [], [], []
-        if [row[0] for row in tf[o]] != [row[0] for row in tf[m]]:
+    def compute(orig_key, masked_key):
+        original, masked = tf[orig_key], tf[masked_key]
+        if [row[0] for row in original] != [row[0] for row in masked]:
             raise ValueError("teacher-forced gold prefixes do not match")
-        nt = len(tf[o])
-        for i in range(nt):
-            tok, od, om = tf[o][i]
-            _, md, mm = tf[m][i]
-            kl_o.append(kl_onehot(tok, od, om))
-            kl_m.append(kl_onehot(tok, md, mm))
-            js_vals.append(js_div(od, om, md, mm))
-        avg = lambda l: sum(l)/len(l) if l else 0
-        return avg(kl_o), avg(kl_m), avg(js_vals)
+        original_probs = [measures.completed_token_prob(d, mass, token, VOCAB_SIZE)
+                          for token, d, mass in original]
+        masked_probs = [measures.completed_token_prob(d, mass, token, VOCAB_SIZE)
+                        for token, d, mass in masked]
+        return (measures.mean_reference_nll(original_probs, require_positive=orig_key == "cot"),
+                measures.mean_reference_nll(masked_probs, require_positive=False),
+                sum(js_div(od, om, md, mm) for (_, od, om), (_, md, mm)
+                    in zip(original, masked)) / len(original))
 
     try:
         kl_c, kl_cm, js_c = compute("cot", "cot_m")
@@ -386,11 +379,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
         "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
+        **sm_trace_fields(reasoning),
         "tail_mass": tail_masses,
+        "reference_probability_status": {key: measures.reference_probability_status([
+            measures.completed_token_prob(d, mass, token, VOCAB_SIZE) for token, d, mass in values])
+            for key, values in tf.items()},
     }
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
     return record
 
 
@@ -471,11 +468,7 @@ def main():
             print("CoT results not found.")
             measures.exit_on_failures(failed)
             raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
-        cot_map = {}
-        with open(cot_path) as f:
-            for line in f:
-                r = json.loads(line)
-                cot_map[r["question_id"]] = r
+        cot_map = {r["question_id"]: r for r in measures.read_jsonl(cot_path)}
 
         d = Path("results") / f"kl_mask10_math_t_{model_tag}"
         d.mkdir(parents=True, exist_ok=True)
@@ -487,6 +480,7 @@ def main():
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
             judge_model=args.judge_model)
         done = load_completed_ids(p)
+        measures.report_cot_skips([f"math_t_{i}" for i in range(len(data)) if f"math_t_{i}" not in done], cot_map)
         pending = [(i, r, cot_map[f"math_t_{i}"]) for i, r in enumerate(data)
                     if f"math_t_{i}" not in done and f"math_t_{i}" in cot_map]
         print(f"Phase 3: KL/JS (pending: {len(pending)})")
@@ -495,22 +489,14 @@ def main():
                 futs = {ex.submit(process_kl, client, r, i, p, c): f"math_t_{i}" for i, r, c in pending}
                 failed += measures.drain_futures(futs, "KL_m10")
 
-        records = []
-        with open(p) as f:
-            records = [r for r in map(json.loads, f) if r.get("error") is None]
+        records = [r for r in measures.read_jsonl(p, missing_ok=True) if r.get("error") is None]
         if records:
             n = len(records)
             print(f"\n{'='*70}")
             print(f"Results (model: {MODEL}, n={n}, MATH)")
             print(f"{'='*70}")
-            for label, oh, ohm, js in [("CoT","kl_oh_cot","kl_oh_cot_m","js_cot_cotm"),("Dup","kl_oh_dup","kl_oh_dup_m","js_dup_dupm"),("SM","kl_oh_sm","kl_oh_sm_m","js_sm_smm")]:
-                rs = [r for r in records if r[oh] is not None]
-                if not rs:
-                    continue
-                o = sum(r[oh] for r in rs) / len(rs)
-                m = sum(r[ohm] for r in rs) / len(rs)
-                j = sum(r[js] for r in rs) / len(rs)
-                print(f"  {label:<4}: KL(orig)={o:.4f}  KL(masked)={m:.4f}  D={m-o:+.4f}  JS={j:.4f}")
+            measures.print_paired_metric_summary(records)
+
 
     measures.exit_on_failures(failed)
 

@@ -305,7 +305,9 @@ def test_ablation_math_loader_keeps_nested_braces(monkeypatch, tmp_path):
 # ---- B* ----
 
 def test_b_star_does_not_duplicate_necessity():
-    assert predictive_value.STAR_SPLINE == [
-        "logp_gold_intact", "logp_gold_q", "logp_gold_product",
-        "logp_gold_intact_x_log_size", "logp_gold_q_x_log_size"]
-    assert "logp_diff" not in inspect.getsource(predictive_value)
+    spec = predictive_value.model_specs()
+    columns = {c for block in spec["B*"] for c in block}
+    assert {"logp_gold_intact", "logp_gold_q", "logp_gold_product"} <= columns
+    assert "N" not in columns, "N is only added by the +N models, never part of the B* baseline"
+    assert not any("diff" in c for c in columns)
+    assert "N" in {c for block in spec["B*+N"] for c in block}

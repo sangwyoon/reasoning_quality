@@ -6,8 +6,8 @@ import pytest
 
 try:
     import sklearn  # noqa: F401
-except Exception as exc:  # missing or binary-incompatible install
-    pytest.skip(f"scikit-learn unusable: {exc}", allow_module_level=True)
+except ModuleNotFoundError as exc:  # only a missing package skips; a broken install must fail
+    pytest.skip(f"scikit-learn not installed: {exc}", allow_module_level=True)
 
 from analysis import flagging as fl
 from analysis import predictive_value as pv

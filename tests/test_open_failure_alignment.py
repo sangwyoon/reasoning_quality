@@ -77,7 +77,7 @@ def test_gsm_necessity_metric_failure_is_recorded(failure, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("name", RUNNERS)
-def test_single_step_removal_is_undefined_not_measured(name, tmp_path, monkeypatch):
+def test_unavailable_step_removal_is_not_measured(name, tmp_path, monkeypatch):
     module = importlib.import_module(name)
     monkeypatch.setattr(module, "VOCAB_SIZE", 10)
     monkeypatch.setattr(module, "remove_one_step", lambda reasoning, seed: (None, -1))

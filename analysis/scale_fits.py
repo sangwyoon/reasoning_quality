@@ -3,10 +3,13 @@
 Input is either
 
 * the per-scale means of the scale table (columns ``family``, ``benchmark``,
-  ``scale_b``, ``measure``, ``mean``), e.g. rows of ``table4.json``; or
+  ``scale_b``, ``measure``, ``mean``) as csv/parquet, or ``table4.json`` itself
+  (its ``rows``). Rows with non-finite ``scale_b`` or ``mean`` (table4's
+  ``no_usable_questions`` rows) are dropped before grouping; or
 * the long records used by ``analysis.table4`` (columns include
   ``question_id`` and ``subtask``). Means are then computed with the same
-  truncation and normalization, and the subtask bootstrap is available.
+  truncation and normalization for descriptive fits. A separate raw-outcome
+  subtask bootstrap implements Appendix B.3.
 
 The fits use the means rounded to the table's displayed precision
 (``table4.DEFAULT_DECIMALS``); the pooled average of rounded means is not
@@ -28,19 +31,17 @@ parameters; ``interior`` (turning point strictly between the smallest and
 largest scale); slopes (per unit of log size) at the smallest and largest
 scale; ``expected_sign`` (necessity: beta2 < 0, robustness: beta2 > 0).
 
-Subtask bootstrap (records input only): same estimand as the tabulated
-fits. The outcome is the truncated, per-question min-max normalized value
-(``table4.normalize``), averaged per question and then per (benchmark,
-subtask, scale) cell; no minimum number of questions per cell is imposed, so
-the full-sample curve equals the tabulated means (the question-weighted ratio
-already down-weights small subtasks). The bootstrap is stratified by benchmark: within each
-(family, benchmark), subtasks are resampled with replacement; the scale mean of
-a benchmark is the question-weighted mean over the drawn subtasks (as in the
-table); the benchmark means are averaged with equal weight at each scale (the
-"pooled_equal_weight" curve); the quadratic is refit. Replicate curves are NOT
-rounded to the table's decimals (the tabulated fits are). Among replicates with
->= 3 distinct scales we report the fraction with the expected curvature sign
-and the fraction that also have an interior turning point. Seeded.
+Subtask bootstrap (records input only): raw outcomes, averaged first over
+duplicate observations of a question, then within each (benchmark, subtask,
+scale) cell with at least five valid questions (Appendix B.2). Within each
+family and outcome, draw J benchmark-qualified subtasks with replacement from
+all J eligible subtasks, without benchmark strata. Average the sampled subtask
+means equally over the subtasks present at each scale; repeated draws retain
+their multiplicity. Refit OLS in log model size to every unrounded curve.
+Among replicates with >=3 distinct valid scales, report the expected-curvature
+fraction and the expected-curvature-and-interior-turning-point fraction.
+The default is 500 replicates (Appendix B.3). The optional common-scale
+composition sensitivity is labelled separately from this paper specification.
 
 Outputs ``scale_fits.json`` and ``scale_fits.md``. These are descriptive fits
 of a three-parameter curve to few scales; they are not a test of a
@@ -63,9 +64,9 @@ EXPECTED_SIGN = {"necessity": -1, "robustness": 1}
 DEFAULT_N_BOOT = 500
 DEFAULT_SEED = 0
 MIN_SCALES = 3
+MIN_VALID_OBS = 5
 COMMON_SCALE_BENCHMARK = "pooled_equal_weight_common_scales"
-BOOTSTRAP_OUTCOME_SCALE = ("normalized (truncated, per-question min-max; same as the table), "
-                           "pooled equal-weight over benchmarks, unrounded")
+BOOTSTRAP_OUTCOME_SCALE = 'raw, unrounded; equal-weight sampled subtask means within family'
 
 
 def fit_quadratic(sizes_b, values) -> dict | None:
@@ -123,7 +124,15 @@ def means_from_records(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(rows, ignore_index=True)
 
 
+def _finite_means(means: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows without a finite scale or mean (e.g. ``no_usable_questions``)."""
+    scale = pd.to_numeric(means["scale_b"], errors="coerce")
+    mean = pd.to_numeric(means["mean"], errors="coerce")
+    return means.loc[np.isfinite(scale) & np.isfinite(mean)]
+
+
 def fits_from_means(means: pd.DataFrame) -> list:
+    means = _finite_means(means)
     means = means.assign(mean=[round(float(v), table4.DEFAULT_DECIMALS)
                                for v in means["mean"]])
     out = []
@@ -175,10 +184,12 @@ def _composition(present: dict, benchmarks: list) -> dict:
 
 
 def _subtask_arrays(fam_df: pd.DataFrame, measure: str) -> dict:
-    """Per benchmark: scales and (subtask x scale) sums / counts of per-question
-    normalized values; every cell with at least one question is kept.
-    ``fam_df`` must come from ``_normalized``."""
-    col = measure + "_norm"
+    """Raw per-question sums/counts in cells with >=5 distinct valid questions.
+
+    Benchmark keys disambiguate identically named subtasks. They do not define
+    resampling strata: `_replicate_curve` concatenates all eligible subtasks.
+    """
+    col = measure
     scales = np.sort(fam_df["scale_b"].unique()).astype(float)
     out = {}
     for bench, bdf in fam_df.groupby("benchmark", sort=True):
@@ -188,33 +199,43 @@ def _subtask_arrays(fam_df: pd.DataFrame, measure: str) -> dict:
                  .groupby(["subtask", "scale_b", "question_id"])[col].mean()
                  .dropna().reset_index())
         cells = per_q.groupby(["subtask", "scale_b"])[col].agg(["sum", "count"])
+        cells = cells.loc[cells['count'] >= MIN_VALID_OBS]
         if cells.empty:
             continue
         sums = cells["sum"].unstack("scale_b").reindex(columns=scales).fillna(0.0)
         counts = cells["count"].unstack("scale_b").reindex(columns=scales).fillna(0.0)
+        retained = per_q.set_index(['subtask', 'scale_b']).index.isin(cells.index)
+        valid_questions = per_q.loc[retained].groupby('subtask')['question_id'].nunique()
         out[str(bench)] = dict(sums=sums.to_numpy(), counts=counts.to_numpy(float),
-                               n_questions=int(per_q.groupby("subtask")["question_id"]
-                                               .nunique().loc[sums.index].sum()),
-                               scales=scales)
+                               subtask_ids=[str(value) for value in sums.index],
+                               n_questions=int(valid_questions.sum()), scales=scales)
     return out
 
 
 def _replicate_curve(arrays: dict, rng):
-    """Pooled equal-weight curve over scales; ``rng=None`` uses the sample itself.
+    """Draw all family subtasks jointly; equal sampled-subtask weight per scale.
 
-    Each benchmark's subtasks are resampled on their own (stratified)."""
+    Missing cells do not enter that scale's denominator. `rng=None` returns
+    the unresampled raw subtask-mean curve, not normalized Table 4 means.
+    """
     curves = []
-    scales = None
+    if not arrays:
+        return np.empty(0), np.empty(0)
+    scales = next(iter(arrays.values()))['scales']
     for bench in sorted(arrays):
         a = arrays[bench]
-        scales = a["scales"]
-        n_sub = a["sums"].shape[0]
-        idx = np.arange(n_sub) if rng is None else rng.integers(0, n_sub, size=n_sub)
-        total, count = a["sums"][idx].sum(axis=0), a["counts"][idx].sum(axis=0)
-        with np.errstate(all="ignore"):
-            curves.append(np.where(count > 0, total / count, np.nan))
-    with np.errstate(all="ignore"):
-        pooled = np.nanmean(np.vstack(curves), axis=0)
+        if not np.array_equal(scales, a['scales']):
+            raise ValueError('subtask arrays must use the same ordered scale grid')
+        means = np.full(a['sums'].shape, np.nan)
+        np.divide(a['sums'], a['counts'], out=means, where=a['counts'] > 0)
+        curves.append(means)
+    values = np.vstack(curves)
+    n_sub = len(values)
+    idx = np.arange(n_sub) if rng is None else rng.integers(0, n_sub, size=n_sub)
+    drawn = values[idx]
+    counts = np.isfinite(drawn).sum(axis=0)
+    pooled = np.full(len(scales), np.nan)
+    np.divide(np.nansum(drawn, axis=0), counts, out=pooled, where=counts > 0)
     return scales, pooled
 
 
@@ -233,8 +254,23 @@ def _bootstrap_composition(arrays: dict) -> dict:
 
 def subtask_bootstrap(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
                       seed: int = DEFAULT_SEED) -> list:
+    if isinstance(n_boot, bool) or not isinstance(n_boot, int) or n_boot < 1:
+        raise ValueError('n_boot must be a positive integer')
     rng = np.random.default_rng(seed)
-    df = _normalized(df)
+    required = ['family', 'benchmark', 'subtask', 'scale_b', 'question_id', *MEASURES]
+    missing = set(required)-set(df.columns)
+    if missing:
+        raise ValueError(f'bootstrap input missing columns: {sorted(missing)}')
+    df = df.copy()
+    if df[required[:5]].isna().any().any():
+        raise ValueError('bootstrap identifiers and model scales must be present')
+    df['question_id'] = df['question_id'].astype(str)
+    df['scale_b'] = pd.to_numeric(df['scale_b'], errors='raise')
+    if not np.isfinite(df['scale_b']).all() or (df['scale_b'] <= 0).any():
+        raise ValueError('bootstrap model scales must be positive and finite')
+    for measure in MEASURES:
+        df[measure] = pd.to_numeric(df[measure], errors='raise')
+    table4._check_finite(df)
     out = []
     for m in MEASURES:
         for fam, fdf in df.groupby("family", sort=True):
@@ -266,7 +302,10 @@ def subtask_bootstrap(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
                 composition_varies=comp["composition_varies"],
                 n_subtasks_by_benchmark=by_bench,
                 n_questions_counted=int(sum(a["n_questions"] for a in arrays.values())),
-                outcome_scale=BOOTSTRAP_OUTCOME_SCALE, stratified_by="benchmark",
+                outcome_scale=BOOTSTRAP_OUTCOME_SCALE, stratified_by=None,
+                resampling_unit='benchmark-qualified subtask within family',
+                weighting='equal weight for each sampled subtask present at a scale, including repeated draws',
+                min_valid_questions_per_cell=MIN_VALID_OBS,
                 n_valid=n_valid,
                 frac_expected_curvature=(n_curv / n_valid if n_valid else None),
                 frac_expected_curvature_interior=(
@@ -278,6 +317,10 @@ def subtask_bootstrap(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
 
 
 def load_input(path) -> pd.DataFrame:
+    if Path(path).suffix == ".json":
+        payload = json.loads(Path(path).read_text())
+        rows = payload["rows"] if isinstance(payload, dict) else payload
+        return pd.DataFrame(rows)
     return table4.load_records(path)
 
 
@@ -295,8 +338,12 @@ def build_report(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
         if not need <= set(df.columns):
             raise ValueError(f"means input needs columns {sorted(need)}")
         means, boot = df, []
-    return {"config": {"n_boot": n_boot, "seed": seed, "decimals": table4.DEFAULT_DECIMALS, "min_scales": MIN_SCALES,
-                       "bootstrap_stratified_by": "benchmark",
+    return {"config": {"truncation_percentiles": list(table4.TRUNC_PCT),
+                       "n_boot": n_boot, "seed": seed, "decimals": table4.DEFAULT_DECIMALS, "min_scales": MIN_SCALES,
+                       'descriptive_fit_outcome_scale': 'normalized Table 4 means rounded to displayed precision',
+                       'min_valid_obs': MIN_VALID_OBS,
+                       "bootstrap_stratified_by": None,
+                       'bootstrap_resampling_unit': 'benchmark-qualified subtask within family',
                        "bootstrap_outcome_scale": BOOTSTRAP_OUTCOME_SCALE},
             "fits": fits_from_means(means), "subtask_bootstrap": boot}
 
@@ -337,7 +384,8 @@ def render_markdown(report: dict) -> str:
                   "scales shared by all benchmarks of the family."]
     if report["subtask_bootstrap"]:
         lines += ["", "## Subtask bootstrap", "",
-                  f"Stratified by benchmark; outcome: {BOOTSTRAP_OUTCOME_SCALE}.", "",
+                  f"Family-wide subtask resampling without benchmark strata; outcome: {BOOTSTRAP_OUTCOME_SCALE}.",
+                  f"Cells require at least {MIN_VALID_OBS} valid questions. Descriptive Table 4 fits remain separate.", "",
                   "| measure | family | subtasks | valid reps | frac expected "
                   "curvature | frac expected curvature and interior | "
                   "frac expected curvature, common scales |",
@@ -362,7 +410,7 @@ def write_outputs(report: dict, out: Path) -> None:
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--input", required=True,
-                   help="table4 means (csv/parquet) or long records")
+                   help="table4 means (csv/parquet/table4.json) or long records")
     p.add_argument("--out", required=True)
     p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)

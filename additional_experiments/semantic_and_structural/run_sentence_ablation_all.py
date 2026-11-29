@@ -16,6 +16,7 @@ from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, get_tokenizer, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
 import controls
+import cot_records
 import measures
 from paraphrase import TokenMasker
 import semantic_edits
@@ -215,7 +216,7 @@ def item_seed(question_id):
 def make_editor(model):
     """Sentence editor on an Anthropic client, independent of the evaluated model.
 
-    No temperature is sent (the editor model does not accept one); a refusal or cut-off raises.
+    Temperature is zero as specified in the paper; API rejections and cut-offs raise.
     """
     from anthropic import Anthropic
     return semantic_edits.make_anthropic_editor(Anthropic(), model, max_tokens=EDITOR_MAX_TOKENS)
@@ -356,7 +357,7 @@ def generate_answer(client, row, reasoning_text):
 def _write(output_path, record):
     with write_lock:
         with open(output_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(measures.dumps_record(record) + "\n")
 
 
 def process_item(client, editor, row, cot_rec, output_path, draw=0, editor_model=None):
@@ -385,7 +386,8 @@ def _mcq_metrics(client, row, ground_truth, texts):
             p_orig = dist
         else:
             metrics[f"js_{name}"] = mcq_js(p_orig, dist, row["letters"])
-        metrics[f"kl_oh_{name}"] = mcq_kl_onehot(ground_truth, dist)
+        metrics[f"kl_oh_{name}"] = measures.mean_reference_nll([dist[ground_truth]], require_positive=name == "orig")
+        metrics[f"reference_probability_status_{name}"] = measures.reference_probability_status([dist[ground_truth]])
         metrics[f"predicted_{name}"] = predicted
         metrics[f"is_correct_{name}"] = predicted == ground_truth
         metrics[f"top_probs_{name}"] = dist
@@ -404,10 +406,14 @@ def _open_metrics(client, row, answer_text, texts):
         if name == "orig":
             orig = res
         else:
-            nt = min(len(orig), len(res))
+            if [position[0] for position in orig] != [position[0] for position in res]:
+                raise ValueError("teacher-forced gold prefixes do not match")
+            nt = len(orig)
             metrics[f"js_{name}"] = sum(
                 tf_js(orig[i][1], orig[i][2], res[i][1], res[i][2]) for i in range(nt)) / nt
-        metrics[f"kl_oh_{name}"] = sum(tf_kl_onehot(t, d, m) for t, d, m in res) / len(res)
+        probabilities = [measures.completed_token_prob(d, mass, token, VOCAB_SIZE) for token, d, mass in res]
+        metrics[f"kl_oh_{name}"] = measures.mean_reference_nll(probabilities, require_positive=name == "orig")
+        metrics[f"reference_probability_status_{name}"] = measures.reference_probability_status(probabilities)
         metrics[f"tail_mass_{name}"] = measures.mean_tail_mass(res)
         generated = generate_answer(client, row, text)
         metrics[f"generated_answer_{name}"] = generated
@@ -440,6 +446,8 @@ def _compute_item(client, editor, row, cot_rec, draw):
         "ground_truth": ground_truth,
         "draw": draw,
         "n_sentences": built["n_sentences"],
+        "edit_fraction": built["edit_fraction"],
+        "delete_empties_trace": built["delete_empties_trace"],
         "n_sent_perturbed": len(built["indices"]),
         "sel_indices": built["indices"],
         "sentence_pairs": built["sentence_pairs"],
@@ -482,6 +490,14 @@ def configure(args):
     check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
 
 
+def load_cot_map(cot_path):
+    """CoT records by question id; conflicting successful duplicates raise ValueError."""
+    cot_map = {}
+    for record in measures.read_jsonl(cot_path):
+        cot_records.add_cot_record(cot_map, record)
+    return cot_map
+
+
 def run(client, dataset, args):
     """Run one dataset's pending items for ``args.draw`` and print the summary."""
     if dataset in OPEN_DATASETS:
@@ -494,11 +510,7 @@ def run(client, dataset, args):
         print(f"No CoT: {cot_path}")
         measures.exit_on_failures([])
         raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
-    cot_map = {}
-    with open(cot_path) as f:
-        for line in f:
-            r = json.loads(line)
-            cot_map[r["question_id"]] = r
+    cot_map = load_cot_map(cot_path)
 
     rows = cfg["load"]()
     row_map = {r["question_id"]: r for r in rows}
@@ -551,19 +563,24 @@ def load_completed_ids(out_path):
 def print_summary(dataset, out_path):
     if not out_path.exists():
         return
-    with open(out_path) as f:
-        records = [r for r in map(json.loads, f)
-                   if r.get("error") is None and "is_correct_orig" in r]
+    records = [r for r in measures.read_jsonl(out_path)
+               if r.get("error") is None and "is_correct_orig" in r]
     if not records:
         return
     n = len(records)
+    # The same selected sentences define all three semantic conditions.
+    n_emptied = sum(bool(r.get("delete_empties_trace")) for r in records)
     print(f"\n{'='*60}\nSentence ablation ({dataset}, {MODEL}, n={n})\n{'='*60}")
     for v in VARIANTS:
-        print(f"  {v:<5}: JS={sum(r[f'js_{v}'] for r in records)/n:.4f}  "
-              f"KL(oh)={sum(r[f'kl_oh_{v}'] for r in records)/n:.4f}  "
+        js = f"{sum(r[f'js_{v}'] for r in records)/n:.4f}"
+        nll_values = [r[f'kl_oh_{v}'] for r in records]
+        nll = "infinite (zero gold probability)" if any(value is None for value in nll_values) else f"{sum(nll_values)/n:.4f}"
+        print(f"  {v:<5}: JS={js}  "
+              f"KL(oh)={nll}  "
               f"acc={sum(r[f'is_correct_{v}'] for r in records)/n:.4f}")
     print(f"  orig : KL(oh)={sum(r['kl_oh_orig'] for r in records)/n:.4f}  "
           f"acc={sum(r['is_correct_orig'] for r in records)/n:.4f}")
+    print(f"  delete emptied the trace: {n_emptied} (retained in the del JS mean, n={n})")
 
 
 def main():

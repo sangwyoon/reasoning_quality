@@ -6,8 +6,8 @@ import pytest
 
 try:
     import sklearn  # noqa: F401
-except Exception as exc:  # missing or binary-incompatible install
-    pytest.skip(f"scikit-learn unusable: {exc}", allow_module_level=True)
+except ModuleNotFoundError as exc:  # only a missing package skips; a broken install must fail
+    pytest.skip(f"scikit-learn not installed: {exc}", allow_module_level=True)
 
 from analysis import predictive_value as pv
 from analysis import regimes
@@ -195,7 +195,7 @@ def test_regimes_use_the_same_spline_controls(monkeypatch):
     assert cat == [c for c in pv.BASE_CAT if data[c].nunique() > 1]
 
 
-def test_regimes_default_baseline_is_bstar_and_recorded(monkeypatch):
+def test_regimes_default_baseline_is_manuscript_b_and_recorded(monkeypatch):
     data, _ = pv.prepare(make_records("r_indep", n_q=100))
     seen = []
     original = pv._make_pipeline
@@ -206,14 +206,15 @@ def test_regimes_default_baseline_is_bstar_and_recorded(monkeypatch):
 
     monkeypatch.setattr(pv, "_make_pipeline", spy)
     out = regimes.adjusted_failure_by_regime(data, seed=2, n_boot=20)
-    varying = [c for c in pv.BASE_SPLINE + pv.STAR_SPLINE if data[c].nunique() > 1]
+    varying = [c for c in pv.BASE_SPLINE if data[c].nunique() > 1]
     assert seen[-1] == varying
-    assert out["baseline"] == "B*" and out["baseline_role"] == "reviewer_requested_headline"
-    assert out["model_spec"]["baseline"] == "B*"
-    assert out["model_spec"]["spline"] == pv.BASE_SPLINE + pv.STAR_SPLINE
-    plain = regimes.adjusted_failure_by_regime(data, seed=2, n_boot=20, baseline="B")
-    assert plain["baseline"] == "B" and plain["baseline_role"] == "secondary"
-    assert plain["model_spec"]["spline"] == pv.BASE_SPLINE
+    assert out["baseline"] == "B" and out["baseline_role"] == "manuscript_panel_d"
+    assert out["model_spec"]["baseline"] == "B"
+    assert out["model_spec"]["spline"] == pv.BASE_SPLINE
+    extended = regimes.adjusted_failure_by_regime(data, seed=2, n_boot=20, baseline="B*")
+    assert extended["baseline"] == "B*" and extended["baseline_role"] == "reviewer_requested_probability_extension"
+    assert extended["model_spec"]["spline"] == pv.BASE_SPLINE + pv.STAR_SPLINE
+    assert pv.HEADLINE_BASELINE == "B*"  # predictive comparison keeps its own role
     with pytest.raises(ValueError, match="baseline"):
         regimes.adjusted_failure_by_regime(data, seed=2, n_boot=20, baseline="X")
 
@@ -223,8 +224,8 @@ def test_regimes_csv_labels_baseline_rows(tmp_path):
     cfg = pv.Config(seed=1, n_knots=4, c_grid=(1.0,), inner_folds=3, n_boot=20, n_splits=0)
     regimes.write_outputs(regimes.build_report(data, cfg, info), tmp_path)
     rows = pd.read_csv(tmp_path / "adjusted_regimes.csv")
-    assert set(rows["baseline"]) == {"B*"}
-    assert set(rows["baseline_role"]) == {"reviewer_requested_headline"}
+    assert set(rows["baseline"]) == {"B"}
+    assert set(rows["baseline_role"]) == {"manuscript_panel_d"}
 
 
 def test_prepare_rejects_non_binary_y():
@@ -273,7 +274,7 @@ def test_gains_label_bstar_as_headline_in_report_and_markdown():
     cfg = pv.Config(seed=1, n_knots=4, c_grid=(1.0,), inner_folds=3, n_boot=20, n_splits=0)
     report, _ = pv.build_report(data, info, cfg, skip_refit=True)
     gains = report["conditional_on_fitted_predictor"]["gains"]
-    assert gains["B*: dN|R"]["baseline_role"] == "reviewer_requested_headline"
+    assert gains["B*: dN|R"]["baseline_role"] == "reviewer_requested_probability_extension"
     assert gains["B: dN|R"]["baseline_role"] == "secondary"
     assert "reviewer-requested B* headline" in pv.render_markdown(report)
 
@@ -285,7 +286,7 @@ def test_write_outputs_has_gains_csv_with_baseline_role(tmp_path):
     pv.write_outputs(report, split, tmp_path)
     rows = pd.read_csv(tmp_path / "gains.csv")
     star = rows[rows["gain"].str.startswith("B*")]
-    assert set(star["baseline_role"]) == {"reviewer_requested_headline"}
+    assert set(star["baseline_role"]) == {"reviewer_requested_probability_extension"}
     assert set(rows[~rows["gain"].str.startswith("B*")]["baseline_role"]) == {"secondary"}
 
 
@@ -313,4 +314,6 @@ def test_regimes_note_warns_about_extrapolation_with_bstar():
     data, info = pv.prepare(make_records("r_indep", n_q=120))
     cfg = pv.Config(seed=1, n_knots=4, c_grid=(1.0,), inner_folds=3, n_boot=20, n_splits=0)
     report = regimes.build_report(data, cfg, info)
-    assert "extrapolate" in report["panel_d_adjusted_regimes"]["ci_note"]
+    assert "extrapolate" not in report["panel_d_adjusted_regimes"]["ci_note"]
+    extended = regimes.build_report(data, cfg, info, baseline="B*")
+    assert "extrapolate" in extended["panel_d_adjusted_regimes"]["ci_note"]

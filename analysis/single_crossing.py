@@ -16,14 +16,21 @@ from analysis.jsonutil import dumps_strict
 
 def crossings(x, values):
     """Discrete sign-transition brackets; exact zero plateaus stay intervals."""
+    x, values = np.asarray(x, dtype=float), np.asarray(values, dtype=float)
+    if (x.ndim != 1 or values.shape != x.shape or len(x) < 1
+            or not np.isfinite(x).all() or not np.isfinite(values).all()
+            or (x[1:] <= x[:-1]).any()):
+        raise ValueError('crossings require finite values and an increasing capability grid')
     nonzero = np.flatnonzero(values != 0)
     found = []
     for left,right in zip(nonzero[:-1],nonzero[1:]):
         if np.sign(values[left]) == np.sign(values[right]):
             continue
         zero_plateau = right-left > 1
+        scale = max(abs(values[left]), abs(values[right]))
+        weight = abs(values[left]/scale) / (abs(values[left]/scale)+abs(values[right]/scale))
         location = (float(x[left+1]) if right-left==2 else None) if zero_plateau else float(
-            x[left]-values[left]*(x[right]-x[left])/(values[right]-values[left]))
+            (1-weight)*x[left] + weight*x[right])
         found.append(dict(direction='positive_to_negative' if values[left]>0 else 'negative_to_positive',
             bracket=[float(x[left]),float(x[right])],location=location,
             location_method='observed_zero' if right-left==2 else
@@ -42,7 +49,7 @@ def evaluate_curve(frame, *, b, d, derivative_method):
     if len(data)<3 or not np.isfinite(data[cols].to_numpy(dtype=float)).all():
         raise ValueError('at least three finite capability points required')
     x=data.capability.to_numpy(dtype=float)
-    if (np.diff(x)<=0).any():
+    if (x[1:]<=x[:-1]).any():
         raise ValueError('capability must be strictly increasing without duplicate points')
     ell,sigma,r,u=(data[c].to_numpy(dtype=float) for c in cols[1:])
     if (ell<=0).any() or (ell>1).any() or (r<=0).any() or any(((v<0)|(v>=1)).any() for v in (sigma,u)):
@@ -58,9 +65,14 @@ def evaluate_curve(frame, *, b, d, derivative_method):
     le,si,re,ue=derivatives
     for col,value in zip(cols[1:],derivatives):
         data[col+'_prime']=value
-    data['necessity_condition']=le/ell-si/(1-sigma)-d*si/(b+d*sigma)
-    data['instability_condition']=re/r-ue/(1-u)
-    data['implied_necessity']=np.log1p(d*ell*(1-sigma)/(b+d*sigma))
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        data['necessity_condition']=le/ell-si/(1-sigma)-d*si/(b+d*sigma)
+        data['instability_condition']=re/r-ue/(1-u)
+    if not np.isfinite(data[['necessity_condition', 'instability_condition']]).all().all():
+        raise ValueError('derived single-crossing conditions must be finite')
+    log_baseline = np.log(b+d*sigma)
+    log_increment = np.log(d)+np.log(ell)+np.log1p(-sigma)
+    data['implied_necessity']=np.logaddexp(log_baseline,log_increment)-log_baseline
     data['instability_shape_factor']=r*(1-u)
     # c_lambda is not supplied; shape factor is not relabelled as measured JS.
     report=dict(b=float(b),d=float(d),derivative_method=derivative_method,

@@ -1,0 +1,17 @@
+# Known-good versions (Python 3.11). Use: pip install -c constraints.txt -r requirements.txt \
+#   -r requirements-analysis.txt -r requirements-dev.txt
+numpy==2.4.6
+scipy==1.17.1
+pandas==3.1.1
+scikit-learn==1.9.1
+statsmodels==0.15.0
+patsy==1.0.3
+pyarrow==26.0.1
+pytest==9.2.0
+python-dotenv==1.2.4
+requests==2.34.2
+tqdm==4.70.1
+tiktoken==0.14.0
+datasets==5.2.0
+openai==3.60.0
+anthropic==2.14.0

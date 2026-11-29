@@ -5,3 +5,4 @@ tqdm
 datasets
 tiktoken
 anthropic
+# Optional extra (provider "litellm" in llm_client.create_client): pip install litellm

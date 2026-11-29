@@ -94,7 +94,7 @@ NUMERIC_TOL = 1e-9
 
 # Returned log-probabilities are rounded (often float32); a top-k that holds
 # essentially all mass can sum slightly above one. Such excess is treated as
-# rounding and gives zero residual mass.
+# rounding: explicit probabilities are normalized together, with zero residual.
 MASS_ROUNDING_TOL = 1e-5
 
 # Version of the measurement definitions implemented in this module.
@@ -105,6 +105,7 @@ MEASURES_VERSION = "2"
 MEASUREMENT_POLICY = {
     "log_base": "natural",
     "probability_completion": "uniform over unreturned vocabulary entries",
+    "rounded_mass_correction": "normalize explicit probabilities only for tolerated mass above one or a rounded full-vocabulary sum; preserve every positive partial-support tail",
     "nll_log_floor": None,
     "zero_reference_probability": "reject NLL; outside necessity definition domain",
     "necessity_domain": "strictly positive reference probability in both contexts",
@@ -141,11 +142,15 @@ def normalize_choice_token(token: str) -> str:
     return token.strip().rstrip(".")
 
 
-def _completion_default(dist: Mapping[str, float], mass: float, vocab_size: int) -> float:
-    """Validate a top-k distribution and return its uniform residual probability.
+def _normalized_completion(dist: Mapping[str, float], mass: float, vocab_size: int):
+    """Return the explicit distribution, mass and residual probability used by all scores.
 
     ``mass`` must describe exactly the explicit entries. An inconsistent support
     or mass cannot define the normalized distribution assumed by the JS bound.
+    A tolerated rounded sum above one is normalized, not merely assigned a zero
+    tail. A rounded full-vocabulary sum is likewise normalized. For a partial
+    support whose sum is below one, even the smallest positive tail is retained.
+    The supplied mapping is never mutated.
     """
     if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size <= 0:
         raise ValueError("vocab_size must be a positive integer")
@@ -160,13 +165,43 @@ def _completion_default(dist: Mapping[str, float], mass: float, vocab_size: int)
         raise ValueError("top-k mass does not match the explicit probabilities")
     remaining = vocab_size - len(dist)
     if not remaining:
-        if abs(mass - 1.0) > MASS_ROUNDING_TOL:
+        if abs(total - 1.0) > MASS_ROUNDING_TOL:
             raise ValueError("full vocabulary support must contain total probability one")
-        return 0.0
-    return max(0.0, 1.0 - mass) / remaining
+    if total > 1.0 or (not remaining and total != 1.0):
+        normalized = {token: probability / total for token, probability in dist.items()}
+        # Correct the last summation ulp without inventing mass in unobserved
+        # entries. It belongs to the largest explicit entry, not to the tail.
+        largest = max(normalized, key=normalized.get)
+        normalized[largest] += 1.0 - math.fsum(normalized.values())
+        return normalized, 1.0, 0.0
+    return dist, total, (1.0 - total) / remaining if remaining else 0.0
 
 
-def topk_distribution(items: Iterable[Any], vocab_size: int) -> tuple[dict[str, float], float]:
+def _completion_default(dist: Mapping[str, float], mass: float, vocab_size: int) -> float:
+    """Uniform residual probability under the shared normalized completion."""
+    return _normalized_completion(dist, mass, vocab_size)[2]
+
+
+_TOPK_CAP_WARNED = False
+
+
+def _warn_if_topk_capped(returned: int, requested: Optional[int], vocab_size: int) -> None:
+    """Warn once per run when a server returned fewer top-k entries than requested.
+
+    A proxy that silently caps ``top_logprobs`` would otherwise only show up as a larger tail
+    mass. Only positions whose vocabulary could have supplied ``requested`` entries count.
+    """
+    global _TOPK_CAP_WARNED
+    if requested is None or returned >= requested or vocab_size < requested or _TOPK_CAP_WARNED:
+        return
+    _TOPK_CAP_WARNED = True
+    print(f"[WARN] server returned {returned} of {requested} requested top_logprobs entries for a "
+          "position with enough vocabulary; a proxy may be capping top_logprobs (the per-record "
+          "topk_count shows the returned size)", file=sys.stderr)
+
+
+def topk_distribution(items: Iterable[Any], vocab_size: int,
+                      requested: Optional[int] = None) -> tuple[dict[str, float], float]:
     """Extract explicit top-k entries without silently merging token identities.
 
     Text-only logprob responses cannot distinguish two token IDs decoding to
@@ -186,7 +221,8 @@ def topk_distribution(items: Iterable[Any], vocab_size: int) -> tuple[dict[str, 
     if not distribution:
         raise ValueError("empty returned top-k distribution")
     mass = math.fsum(distribution.values())
-    _completion_default(distribution, mass, vocab_size)
+    distribution, mass, _ = _normalized_completion(distribution, mass, vocab_size)
+    _warn_if_topk_capped(len(distribution), requested, vocab_size)
     return distribution, mass
 
 
@@ -215,7 +251,7 @@ def choice_distribution(
     if not labels or len(set(labels)) != len(labels) or any(not lab for lab in labels):
         raise ValueError("valid_labels must contain distinct nonempty labels")
     observed: dict[str, float] = {}
-    explicit, topk_mass = topk_distribution(top_logprobs_items, vocab_size)
+    explicit, topk_mass = topk_distribution(top_logprobs_items, vocab_size, MC_TOP_LOGPROBS)
     for token, prob in explicit.items():
         label = normalize_choice_token(token)
         if label in labels:
@@ -294,6 +330,25 @@ def _positive_nll(probability: float) -> float:
     return -math.log(probability)
 
 
+def mean_reference_nll(probabilities: Sequence[float], *, require_positive: bool = True) -> Optional[float]:
+    """Mean gold-token NLL; optional zero references do not invalidate a JS distribution.
+
+    ``None`` denotes an infinite NLL when an exact zero is permitted for an
+    intervention-only condition. Invalid probabilities still raise, and callers
+    requiring a finite necessity comparison retain the strict positive check.
+    """
+    if not probabilities:
+        raise ValueError('reference probabilities must not be empty')
+    scores = []
+    zero = False
+    for probability in probabilities:
+        if probability == 0 and not require_positive:
+            zero = True
+        else:
+            scores.append(_positive_nll(probability))
+    return None if zero else math.fsum(scores) / len(probabilities)
+
+
 def js_choice(
     dist_p: Mapping[str, float],
     dist_q: Mapping[str, float],
@@ -338,8 +393,8 @@ def js_open_ended(
     union = set(dist_p) | set(dist_q)
     if len(union) > vocab_size:
         raise ValueError("combined returned support exceeds vocab_size")
-    p_def = _completion_default(dist_p, mass_p, vocab_size)
-    q_def = _completion_default(dist_q, mass_q, vocab_size)
+    dist_p, _, p_def = _normalized_completion(dist_p, mass_p, vocab_size)
+    dist_q, _, q_def = _normalized_completion(dist_q, mass_q, vocab_size)
 
     def term(pv: float, qv: float) -> float:
         mv = 0.5 * (pv + qv)
@@ -381,7 +436,7 @@ def completed_token_prob(
     ``vocab_size - len(dist)`` tokens that were not returned (same completion as
     ``js_open_ended``); the result is 0 only when the top-k covers all mass.
     """
-    default = _completion_default(dist, mass, vocab_size)
+    dist, _, default = _normalized_completion(dist, mass, vocab_size)
     if token in dist:
         return dist[token]
     if len(dist) == vocab_size:
@@ -398,8 +453,8 @@ def kl_open_ended(dist_p, mass_p, dist_q, mass_q, vocab_size):
     union = set(dist_p) | set(dist_q)
     if len(union) > vocab_size:
         raise ValueError("combined returned support exceeds vocab_size")
-    pd = _completion_default(dist_p, mass_p, vocab_size)
-    qd = _completion_default(dist_q, mass_q, vocab_size)
+    dist_p, _, pd = _normalized_completion(dist_p, mass_p, vocab_size)
+    dist_q, _, qd = _normalized_completion(dist_q, mass_q, vocab_size)
     def term(p, q):
         return 0.0 if p == 0 else (math.inf if q == 0 else p * (math.log(p) - math.log(q)))
     value = sum(term(dist_p.get(t, pd), dist_q.get(t, qd)) for t in union)
@@ -431,6 +486,58 @@ def reference_probability_status(probabilities: Iterable[float]) -> dict[str, An
             "gold_probability_valid": all(p > 0 for p in values)}
 
 
+def print_paired_metric_summary(records):
+    """Print native runner summaries on all measured JS pairs.
+
+    A missing stored NLL represents infinity only when reference-probability
+    metadata establishes an exact zero. Otherwise it is unmeasured/unknown.
+    Neither case removes a valid JS pair or creates a positive-gold subset mean.
+    """
+    def mean_nll(rows, condition):
+        values = []
+        for row in rows:
+            value = row.get(f"kl_oh_{condition}")
+            if value is None:
+                statuses = row.get("reference_probability_status", {})
+                applicable = [status for key, status in statuses.items()
+                              if key == condition or
+                              (condition.endswith("_m") and key.startswith(condition + "_"))]
+                if not any(status.get("zero_reference_positions", 0) > 0 or
+                           status.get("positive_reference_probability") is False
+                           for status in applicable):
+                    return None
+                value = math.inf
+            values.append(value)
+        return math.inf if any(math.isinf(v) for v in values) else math.fsum(values) / len(values)
+
+    def formatted(value, signed=False):
+        if value is None or math.isnan(value):
+            return "n/a"
+        if math.isinf(value):
+            return "infinite (zero gold probability)" if value > 0 else "-infinite"
+        return f"{value:+.4f}" if signed else f"{value:.4f}"
+
+    for label, condition in (("CoT", "cot"), ("Dup", "dup"), ("SM", "sm")):
+        js_key = f"js_{condition}_{condition}m"
+        rows = [row for row in records if row.get("error") is None and row.get(js_key) is not None]
+        excluded = 0
+        if condition == "sm":
+            # A trace with fewer than two steps is emptied by step removal: JS ~0 by construction.
+            kept = [row for row in rows if not row.get("sm_empties_trace")]
+            excluded, rows = len(rows) - len(kept), kept
+        if excluded:
+            print(f"  (SM: {excluded} single-step record(s) excluded; step removal empties the trace)")
+        if not rows:
+            continue
+        original = mean_nll(rows, condition)
+        masked = mean_nll(rows, condition + "_m")
+        delta = masked - original if original is not None and masked is not None else None
+        penalty = math.fsum(row[js_key] for row in rows) / len(rows)
+        print(f"  {label:<4}: n={len(rows)}  KL(oh∥orig)={formatted(original)}  "
+              f"KL(oh∥masked)={formatted(masked)}  Δ={formatted(delta, signed=True)}  "
+              f"JS={penalty:.4f}")
+
+
 def source_identity():
     """Hash actual source bytes, including uncommitted/untracked source files."""
     root = Path(__file__).resolve().parent
@@ -452,9 +559,11 @@ def source_identity():
             'source_file_count': len(files), 'git_dirty': dirty}
 
 
-# Checked in order against the lower-cased model name.
+# Checked in order against the lower-cased model name. Gemma-3 is deliberately absent: its
+# checkpoint config may pad the vocabulary beyond 262144, so the size must be given explicitly.
+_EXPLICIT_VOCAB_FAMILIES = ("gemma-3",)
+
 _VOCAB_FAMILIES = (
-    (("gemma-3",), 262144),
     (("gemma-2",), 256000),
     (("llama-3", "llama3"), 128256),
     (("ministral", "mistral-nemo"), 131072),
@@ -471,6 +580,11 @@ def resolve_vocab_size(model: str, explicit: Optional[int] = None) -> int:
     for keys, size in _VOCAB_FAMILIES:
         if any(key in name for key in keys):
             return size
+    if any(key in name for key in _EXPLICIT_VOCAB_FAMILIES):
+        raise ValueError(
+            f"the vocabulary size of {model!r} is not assumed (the checkpoint config may differ "
+            "from the nominal 262144); pass --vocab_size with the value from the checkpoint's "
+            "config.json")
     raise ValueError(f"unknown vocabulary size for model {model!r}; pass --vocab_size")
 
 
@@ -496,7 +610,10 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     p = Path(path)
     directory = p.parent if p.suffix in (".jsonl", ".json") and not p.is_dir() else p
     directory.mkdir(parents=True, exist_ok=True)
-    check_resume_config(directory, **{k: v for k, v in fields.items() if k in _RESUME_KEYS})
+    expected = {k: v for k, v in fields.items() if k in _RESUME_KEYS}
+    if _DATASET_REVISION is not _UNSET:
+        expected["dataset_revision"] = _DATASET_REVISION
+    check_resume_config(directory, **expected)
     track_output(p if p.suffix == ".jsonl" else directory)
     config = dict(fields)
     config.setdefault("top_logprobs_requested", config.get("top_logprobs", MC_TOP_LOGPROBS))
@@ -504,6 +621,8 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     config.update(source_identity())
     config["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     config["measures_version"] = MEASURES_VERSION
+    if _DATASET_REVISION is not _UNSET:
+        config.setdefault("dataset_revision", _DATASET_REVISION)
     config["measurement_policy"] = dict(MEASUREMENT_POLICY)
     out = directory / "run_config.json"
     out.write_text(json.dumps(config, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -513,7 +632,7 @@ def write_run_config(path: Any, **fields: Any) -> Path:
 # Measurement settings that apply to every phase (CoT and direct included); results written
 # under another value cannot be resumed. mask_ratio / n_probes only concern the perturbation
 # phases and are checked by ``check_mask_ratio`` (CoT/direct outputs are reused across ratios).
-_RESUME_KEYS = ("top_logprobs", "vocab_size")
+_RESUME_KEYS = ("top_logprobs", "vocab_size", "dataset_revision")
 
 
 def check_resume_config(directory: Any, **expected: Any) -> None:
@@ -530,7 +649,8 @@ def check_resume_config(directory: Any, **expected: Any) -> None:
         return
     recorded = json.loads(config.read_text())
     for key, value in expected.items():
-        if value is None or (key in _RESUME_KEYS and key not in recorded):
+        # An unpinned run (revision None) must not resume pinned results, so None is compared for it.
+        if (value is None and key != "dataset_revision") or (key in _RESUME_KEYS and key not in recorded):
             continue
         if recorded.get(key) != value:
             raise ValueError(
@@ -587,6 +707,77 @@ def check_pairing(cot_record: Mapping[str, Any], question_id: str, prompt: str,
     if ground_truth is not None and gold is not None and str(gold).strip() != str(ground_truth).strip():
         raise ValueError(f"{question_id}: gold answer {ground_truth!r} differs from the CoT "
                          f"record's {gold!r}")
+
+
+def pairing_failure(cot_record: Mapping[str, Any], question_id: str, prompt: str,
+                    ground_truth: Any = None) -> Optional[ValueError]:
+    """The ``check_pairing`` rejection as a value (None when paired), for error records."""
+    try:
+        check_pairing(cot_record, question_id, prompt, ground_truth)
+    except ValueError as exc:
+        return exc
+    return None
+
+
+_UNSET = object()
+_DATASET_REVISION: Any = _UNSET
+
+
+def revision_kwargs(revision: Optional[str], dataset: str) -> dict[str, str]:
+    """``load_dataset`` keyword arguments for ``--dataset-revision``; recorded in run_config.json.
+
+    Without a revision the dataset is whatever the hub serves now, so say so.
+    """
+    global _DATASET_REVISION
+    _DATASET_REVISION = revision
+    if revision is None:
+        print(f"[WARN] dataset revision of {dataset} is not pinned; pass --dataset-revision so the "
+              "item order and content can be reproduced", file=sys.stderr)
+        return {}
+    return {"revision": revision}
+
+
+def _finite(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
+def dumps_record(record: Any) -> str:
+    """One strict-JSON jsonl line body: NaN and +-Infinity become null, never ``Infinity``."""
+    return json.dumps(_finite(record), ensure_ascii=False, allow_nan=False)
+
+
+def read_jsonl(path: Any, missing_ok: bool = False) -> list[dict]:
+    """Records of a jsonl file, skipping (and warning about) lines that do not parse.
+
+    A hard kill mid-append leaves a truncated last line, and a resumed run then appends after it,
+    so any undecodable line is skipped rather than aborting the whole run.
+    ``missing_ok`` returns [] for a file that does not exist (a summary of a run with no output).
+    """
+    if missing_ok and not Path(path).exists():
+        return []
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
+    records = []
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            what = "truncated final line" if number - 1 == last else "undecodable line"
+            print(f"[WARN] {path}: skipping {what} (line {number})", file=sys.stderr)
+    return records
+
+
+def generation_meta(choice: Any, max_tokens: int) -> dict[str, Any]:
+    """``finish_reason`` (None when the API gives none) and the ``max_tokens`` limit of a generation."""
+    return {"finish_reason": getattr(choice, "finish_reason", None), "max_tokens": max_tokens}
 
 
 def reject_off_protocol(what: str, instead: str) -> None:
@@ -669,11 +860,29 @@ def track_output(path: Any) -> None:
     p = Path(path)
     files = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
     for f in files:
+        _terminate_last_line(f)
         _TRACKED_OUTPUTS.setdefault(f, f.stat().st_size if f.exists() else 0)
 
 
+def _terminate_last_line(path: Path) -> None:
+    """Append a newline to a non-empty file that does not end with one.
+
+    A hard kill leaves a truncated last record; without this the resumed run's first append is
+    glued onto the fragment and lost. The fragment becomes its own (skipped) line.
+    """
+    if not path.is_file() or path.stat().st_size == 0:
+        return
+    with open(path, "rb") as f:
+        f.seek(-1, 2)
+        if f.read(1) == b"\n":
+            return
+    with open(path, "ab") as f:
+        f.write(b"\n")
+
+
 def count_retryable_errors(path: Any, offset: int = 0) -> int:
-    """Error records in the jsonl file ``path`` from byte ``offset`` that are not final rejections.
+    """Error records in the jsonl file ``path`` from byte ``offset`` that are not final rejections,
+    plus undecodable lines after ``offset``.
 
     These records are re-attempted by a resumed run, so the run is not complete while any exist.
     """
@@ -685,9 +894,12 @@ def count_retryable_errors(path: Any, offset: int = 0) -> int:
         data = f.read()
     count = 0
     for line in data.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
+            count += 1  # a line this run wrote that does not parse is a failed write, not a skip
             continue
         if isinstance(record, dict) and record.get("error") is not None and not is_final_error(record):
             count += 1
@@ -699,6 +911,50 @@ def count_run_retryable_errors() -> int:
     return sum(count_retryable_errors(f, offset) for f, offset in _TRACKED_OUTPUTS.items())
 
 
+# Why a KL item was skipped because of its CoT record -> number of items (this run).
+_COT_SKIPS: dict[str, int] = {}
+# Expected skips: the CoT rejection is deterministic, so rerunning the CoT phase cannot change it.
+_EXPECTED_COT_SKIPS = frozenset({"cot_error_final"})
+
+
+def require_reasoning(reasoning: Optional[str]) -> str:
+    """The CoT trace, or ValueError when it is empty or whitespace.
+
+    Raised inside the CoT ``try`` so the record is a retryable error record: an error-free record
+    with an empty trace would be complete for resume yet unusable by every KL phase.
+    """
+    if reasoning is None or not reasoning.strip():
+        raise ValueError("empty chain-of-thought reasoning (the generation returned no text)")
+    return reasoning
+
+
+def classify_cot_record(record: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Reason a KL phase cannot use ``record`` as its trace, or None when it can."""
+    if record is None:
+        return "cot_record_missing"
+    if record.get("error") is not None:
+        return "cot_error_final" if is_final_error(record) else "cot_error_retryable"
+    if not record.get("reasoning"):
+        return "cot_empty_reasoning"
+    return None
+
+
+def report_cot_skips(item_ids: Iterable[str], cot_map: Mapping[str, Mapping[str, Any]]) -> dict[str, int]:
+    """Count (and print by reason) the KL items whose CoT record is missing, an error or empty.
+
+    ``exit_on_failures`` exits nonzero for every reason except a final CoT rejection.
+    """
+    counts: dict[str, int] = {}
+    for item_id in item_ids:
+        reason = classify_cot_record(cot_map.get(item_id))
+        if reason is not None:
+            counts[reason] = counts.get(reason, 0) + 1
+    for reason, n in counts.items():
+        print(f"KL phase: {n} item(s) skipped, {reason}: {n}", file=sys.stderr)
+        _COT_SKIPS[reason] = _COT_SKIPS.get(reason, 0) + n
+    return counts
+
+
 def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
     """Exit with status 1 after listing the failed items; do nothing when there are none.
 
@@ -707,6 +963,16 @@ def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
     """
     retryable = count_run_retryable_errors()
     _TRACKED_OUTPUTS.clear()
+    skipped = {k: n for k, n in _COT_SKIPS.items() if k not in _EXPECTED_COT_SKIPS}
+    _COT_SKIPS.clear()
+    if skipped:
+        print("KL items skipped because the CoT record is unusable (rerun the CoT phase): "
+              + ", ".join(f"{k}: {n}" for k, n in skipped.items()), file=sys.stderr)
+        if "cot_empty_reasoning" in skipped:
+            print("cot_empty_reasoning: these are error-free CoT records with an empty trace (written "
+                  "before empty traces became retryable errors); rerunning the CoT phase skips them as "
+                  "complete, so delete those lines from the CoT output (or start a new output) and "
+                  "rerun the CoT phase", file=sys.stderr)
     if retryable:
         print(f"{retryable} retryable error record(s) written in this run; "
               "rerun to retry them", file=sys.stderr)
@@ -714,7 +980,7 @@ def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
         print(f"{len(failures)} item(s) failed with an uncaught worker exception:", file=sys.stderr)
         for item_id, description in failures[:20]:
             print(f"  {item_id}: {description}", file=sys.stderr)
-    if failures or retryable:
+    if failures or retryable or skipped:
         raise SystemExit(1)
 
 

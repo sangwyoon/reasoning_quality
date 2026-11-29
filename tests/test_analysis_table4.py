@@ -24,21 +24,21 @@ def make_records(n_q=40, n_sub=4, peak=4.0, seed=0, noise=0.05):
     return pd.DataFrame(rows)
 
 
-def test_few_subtask_clusters_use_t_cluster_interval():
+def test_default_uses_explicit_unbounded_normal_cluster_interval():
     tab = table4.build_table(make_records(), n_boot=300, seed=1)
     assert not [c for c in tab.columns if c.startswith(("pct_", "norm_"))]
     assert (tab["cluster_unit"] == "subtask").all() and (tab["n_clusters"] == 4).all()
     assert (tab["n_subtasks"] == 4).all()
     ok = tab[tab["ci_status"] == "ok"]
-    assert len(ok) and (ok["ci_method"] == "t_cluster").all()
+    assert len(ok) and (ok["ci_method"] == "normal_cluster").all()
     assert (ok["ci_lo"] <= ok["mean"]).all() and (ok["mean"] <= ok["ci_hi"]).all()
-    assert (ok["ci_lo"] >= 0).all() and (ok["ci_hi"] <= 1).all()
+    assert not ok['clipped'].any()
     md = table4.render_markdown(tab, 99.0)
     assert "studentized" in md and "t_cluster" in md and "percentile" not in md
 
 
 def test_many_clusters_use_studentized_interval():
-    tab = table4.build_table(make_records(n_q=60, n_sub=12), n_boot=200, seed=1)
+    tab = table4.build_table(make_records(n_q=60, n_sub=12), n_boot=200, seed=1, ci_method='studentized')
     ok = tab[tab["ci_status"] == "ok"]
     assert len(ok) and (ok["ci_method"] == "studentized").all()
 
@@ -47,12 +47,12 @@ def test_few_cluster_interval_is_t_interval_of_cluster_se():
     from scipy import stats
     values = np.array([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     clusters = np.array(["a", "a", "b", "b", "c", "c"])
-    out = table4.intervals(values, clusters, 90.0, 500, np.random.default_rng(3))
+    out = table4.intervals(values, clusters, 90.0, 500, np.random.default_rng(3), ci_method='t_cluster')
     half = stats.t.ppf(0.95, 2) * out["se"]
     assert out["ci_method"] == "t_cluster" and out["ci_status"] == "ok"
-    assert out["ci_lo"] == pytest.approx(max(0.0, 0.5 - half))
-    assert out["ci_hi"] == pytest.approx(min(1.0, 0.5 + half))
-    assert out["clipped"] is bool(0.5 - half < 0 or 0.5 + half > 1)
+    assert out["ci_lo"] == pytest.approx(0.5 - half)
+    assert out["ci_hi"] == pytest.approx(0.5 + half)
+    assert out["clipped"] is False
 
 
 def test_t_cluster_coverage_at_four_clusters():
@@ -62,19 +62,20 @@ def test_t_cluster_coverage_at_four_clusters():
         cl = np.repeat(np.arange(4), 10)
         vals = np.clip(truth + 0.1 * rng.standard_normal(4)[cl]
                        + 0.1 * rng.standard_normal(40), 0, 1)
-        out = table4.intervals(vals, cl, 95.0, 50, rng)
-        assert 0.0 <= out["ci_lo"] <= out["ci_hi"] <= 1.0
+        out = table4.intervals(vals, cl, 95.0, 50, rng, ci_method='t_cluster')
+        assert out["ci_lo"] <= out["ci_hi"]
         covered += out["ci_lo"] <= truth <= out["ci_hi"]
     assert covered / reps >= 0.90
 
 
-def test_absurd_few_cluster_studentized_interval_is_gone():
+def test_explicit_t_interval_does_not_use_bootstrap():
     rng = np.random.default_rng(1)
     cl = np.repeat(np.arange(4), 15)
     vals = np.clip(0.5 + 0.1 * rng.standard_normal(4)[cl] + 0.1 * rng.standard_normal(60), 0, 1)
-    out = table4.intervals(vals, cl, 99.0, 2000, np.random.default_rng(0))
+    out = table4.intervals(vals, cl, 99.0, 2000, np.random.default_rng(0), ci_method='t_cluster')
     assert out["ci_method"] == "t_cluster" and out["ci_status"] == "ok"
-    assert 0.0 <= out["ci_lo"] <= out["mean"] <= out["ci_hi"] <= 1.0
+    assert out["ci_lo"] <= out["mean"] <= out["ci_hi"]
+    assert out['n_boot_used'] == 0
 
 
 def test_nonfinite_values_are_rejected():
@@ -92,7 +93,7 @@ def test_question_clusters_match_bootstrap_t_by_hand():
     values = np.array([0.0, 0.1, 0.2, 0.9, 1.0, 0.3, 0.05, 0.6, 0.45, 0.15, 0.7, 0.85])
     n = len(values)
     assert n >= table4.MIN_CLUSTERS
-    out = table4.intervals(values, np.arange(n), 90.0, 500, np.random.default_rng(3))
+    out = table4.intervals(values, np.arange(n), 90.0, 500, np.random.default_rng(3), ci_method='studentized')
     draws = values[np.random.default_rng(3).integers(0, n, size=(500, n))]
     se_star = draws.std(axis=1, ddof=1) / np.sqrt(n)
     use = se_star > 1e-12
@@ -106,12 +107,12 @@ def test_question_clusters_match_bootstrap_t_by_hand():
     assert out["ci_method"] == "studentized"
 
 
-def test_studentized_interval_is_clipped_to_unit_interval_and_flagged():
+def test_studentized_interval_is_unbounded_without_clipping():
     values = np.array([0.0] * 8 + [0.05, 1.0])
-    out = table4.intervals(values, np.arange(10), 99.0, 4000, np.random.default_rng(0))
+    out = table4.intervals(values, np.arange(10), 99.0, 4000, np.random.default_rng(0), ci_method='studentized')
     assert out["ci_method"] == "studentized"
-    assert out["ci_hi"] <= 1.0 and out["ci_lo"] >= 0.0
-    assert out["clipped"] is True
+    assert out["ci_hi"] > 1.0 or out["ci_lo"] < 0.0
+    assert out["clipped"] is False
 
 
 def test_cluster_mean_stays_the_mean_over_questions():
@@ -122,7 +123,7 @@ def test_cluster_mean_stays_the_mean_over_questions():
     assert (out["n_questions"], out["n_clusters"]) == (6, 3)
     resid = np.array([0.0 - 4 * 0.25, 1.0 - 0.25, 0.5 - 0.25])
     assert out["se"] == pytest.approx(np.sqrt(1.5 * (resid ** 2).sum()) / 6)
-    assert out["ci_method"] == "t_cluster" and out["n_boot_zero_se"] == 0
+    assert out["ci_method"] == "normal_cluster" and out["n_boot_zero_se"] == 0
 
 
 @pytest.mark.parametrize("values,clusters,status", [
@@ -132,7 +133,7 @@ def test_cluster_mean_stays_the_mean_over_questions():
 ])
 def test_undefined_interval_is_reported(values, clusters, status):
     out = table4.intervals(np.array(values), np.array(clusters), 99.0, 50,
-                           np.random.default_rng(0))
+                           np.random.default_rng(0), ci_method='t_cluster')
     assert out["ci_status"] == status
     assert np.isnan(out["ci_lo"]) and np.isnan(out["ci_hi"])
     assert out["ci_method"] == "none" and out["clipped"] is False
@@ -205,17 +206,17 @@ def test_cli(tmp_path):
     assert (out / "table4.md").exists()
 
 
-def test_normalization_uses_only_questions_observed_at_all_scales():
+def test_normalization_retains_questions_observed_at_available_scales():
     df = make_records(n_q=12, n_sub=4, noise=0.0)
-    # q0 is missing at the largest scale: it must not be normalized or used.
+    # q0 is missing at the largest scale; its other observed scales are retained.
     df = df[~((df.question_id == "q0") & (df.scale_b == 16.0))]
     norm = table4.normalize(df, "necessity")
-    assert norm[df.question_id == "q0"].isna().all()
+    assert norm[df.question_id == "q0"].notna().all()
     assert norm[df.question_id != "q0"].notna().all()
     tab = table4.build_table(df, n_boot=20, seed=0)
     nec = tab[tab.measure == "necessity"]
     assert (nec["n_questions_incomplete"] == 1).all()
-    assert nec.set_index("scale_b").loc[1.0, "n_questions"] == 11
+    assert nec.set_index("scale_b").loc[1.0, "n_questions"] == 12
     assert nec.set_index("scale_b").loc[16.0, "n_questions"] == 11
 
 

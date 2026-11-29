@@ -3,11 +3,12 @@
 Rerunning with the same --out and settings evaluates only the items whose last
 record has an error and appends their new records.
 
-No benchmark subsampling. The paper uses one 10% masking probe and one
-validation edit per MCQ trace (--n-probes 1 --n-validation-edits 1).
+No benchmark subsampling. Probe and validation-edit counts are explicit run
+settings; the manuscript does not specify their counts.
 Items follow paper_protocol.py's schema.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -46,9 +47,18 @@ def validate_item(item, model):
         raise ValueError('trace source model must match the evaluated checkpoint')
     if not math.isfinite(float(item['scale_b'])) or float(item['scale_b']) <= 0:
         raise ValueError('scale_b must be positive and finite')
-    if any(not str(item[key]).strip() for key in required if key != 'scale_b'):
+    if any(item[key] is None or not str(item[key]).strip() for key in required if key != 'scale_b'):
         raise ValueError('item metadata, prompts, trace and gold answer must be nonempty')
+    if any(not isinstance(item[key], str) for key in
+           ('prompt', 'direct_prompt', 'followup', 'reasoning', 'ground_truth')):
+        raise ValueError('prompts, trace and gold answer must be strings')
     _validate_labels(item)
+
+
+def stored_settings(args):
+    """Settings as written to run_config.json: path arguments as basenames, so the file records
+    no absolute (home) directory; resume compares this same form."""
+    return {k: (Path(v).name if k in ('items', 'out') else v) for k, v in vars(args).items()}
 
 
 def main(argv=None):
@@ -82,6 +92,9 @@ def main(argv=None):
         metadata.add((item['family'], float(item['scale_b'])))
     if len(metadata) != 1:
         p.error('one checkpoint must have one family and parameter count')
+    manifest_sha256 = hashlib.sha256(json.dumps(
+        items, sort_keys=True, ensure_ascii=False, allow_nan=False,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
     out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
     config_dir = out.parent / (out.name + '.provenance')
     if out.exists() != (config_dir / 'run_config.json').exists():
@@ -89,12 +102,20 @@ def main(argv=None):
     resuming, completed = out.exists(), set()
     if resuming:
         stored = json.loads((config_dir / 'run_config.json').read_text())
-        changed = [k for k, v in vars(a).items() if k != 'out' and stored.get(k) != v]
+        changed = [k for k, v in stored_settings(a).items() if k != 'out' and stored.get(k) != v]
         if changed:
             p.error(f'resuming with settings that differ from the stored run: {changed}')
-        completed = {(str(r['benchmark']), str(r['question_id']))
-                     for r in map(json.loads, filter(str.strip, out.read_text().splitlines()))
-                     if measures.is_completed_record(r)}
+        if stored.get('manifest_sha256') != manifest_sha256:
+            p.error('input manifest changed or stored manifest fingerprint is absent; use a new output')
+        if stored.get('source_sha256') != measures.source_identity()['source_sha256']:
+            p.error('source revision changed or stored source fingerprint is absent; use a new output')
+        latest = {}
+        for r in measures.read_jsonl(out):
+            key = (str(r['benchmark']), str(r['question_id']))
+            if key not in seen or r.get('model') != a.model:
+                p.error('output contains records outside this checkpoint/input manifest')
+            latest[key] = r
+        completed = {key for key, r in latest.items() if measures.is_completed_record(r)}
     check_reasoning_support(a.model, 'vllm', generates_trace=False)
     editor = audit = None
     if a.n_validation_edits or a.audit_leakage:
@@ -105,9 +126,11 @@ def main(argv=None):
     evaluator = Evaluator(create_client('vllm'), a.model, a.vocab_size,
                           measures.openai_judge(a.judge_model))
     if resuming:
+        measures.track_output(out)  # terminate a truncated last line so the next append is not glued on
         config_path = (config_dir / 'run_config.json').relative_to(out.parent)
     else:
-        config_path = measures.write_run_config(config_dir, **vars(a), top_logprobs=200,
+        config_path = measures.write_run_config(config_dir, **stored_settings(a), top_logprobs=200,
+            manifest_sha256=manifest_sha256,
             reasoning_protocol=reasoning_protocol(a.model),answer_thinking=False,
             masking_unit='whitespace', editor_temperature=None,
             agreement_definition='exact stripped final-answer equality').relative_to(out.parent)
@@ -123,7 +146,10 @@ def main(argv=None):
                 if steps:
                     failed += 1
                 error = '; '.join(f'{k}: {v}' for k, v in steps.items()) or None
-                kinds = [result.get('step_error_kinds', {}).get(step) for step in steps]
+                # The semantic editor is unseeded: a rerun draws different edits, so a
+                # validation_edits error is never final, whatever its kind or the other steps'.
+                kinds = [None if step == 'validation_edits' else result.get('step_error_kinds', {}).get(step)
+                         for step in steps]
                 # Final only if every step error is final; one retryable error keeps the record retryable.
                 error_kind = next((k for k in kinds if k not in measures.FINAL_ERROR_KINDS),
                                   kinds[0] if kinds else None)
@@ -134,7 +160,7 @@ def main(argv=None):
                 result = {key: item[key] for key in ('question_id', 'model', 'family', 'benchmark', 'scale_b')}
                 result.update(error=measures.describe_exception(exc),
                               error_kind=measures.error_kind(exc), run_config=str(config_path))
-            sink.write(json.dumps(result, ensure_ascii=False) + '\n'); sink.flush()
+            sink.write(measures.dumps_record(result) + '\n'); sink.flush()
     return 1 if failed else 0
 
 

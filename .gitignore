@@ -4,3 +4,11 @@ __pycache__/
 .env
 .venv/
 logs/
+
+# experiment outputs
+results/
+run/
+tables/
+out/
+data/
+.DS_Store

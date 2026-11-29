@@ -4,16 +4,16 @@ Required: family, benchmark, subtask, question_id, scale_b, necessity, robustnes
 Confidence adjustment additionally needs logp_gold_q and log_trace_len.
 No reported coefficients are embedded. All outputs are fitted from the input.
 
-Defaults (chosen, not stated in the paper; all recorded in the output config):
-* ``DEFAULT_ENDPOINT_DF`` = infinity: the Lind-Mehlum endpoint slope tests use
-  the normal reference (a Wald z test), consistent with the normal Wald tests
-  of the quadratic term. Pass ``--endpoint-df`` for a finite t reference.
-  Infinite df is serialized as ``null`` with ``"reference": "normal"``.
+Protocol settings and explicit implementation choices (recorded in output config):
+* Endpoint slope tests use one-sided t statistics as stated in Appendix B.2.
+  Their degrees of freedom are not specified, so ``--endpoint-df`` is required
+  to run them. An explicitly requested infinite-df normal approximation is
+  labelled as a sensitivity convention, not the manuscript's default test.
 * ``DEFAULT_SPLINE_DF`` = 4: cubic B-spline of the gold-answer question-only
   log-probability with one interior knot, in the confidence/difficulty control.
   The control runs by default when ``logp_gold_q`` and ``log_trace_len`` are
   present (``--skip-confidence-adjustment`` turns it off).
-* ``DEFAULT_MIN_VALID`` = 5 questions per (subtask, scale) cell.
+* ``DEFAULT_MIN_VALID`` = 5 questions per (subtask, scale) cell, as in Appendix B.2.
 The control's standard error is question-clustered with the LSDV
 finite-sample correction (see ``se_convention`` in the output).
 """
@@ -30,7 +30,7 @@ from scipy import stats
 from analysis.jsonutil import dumps_strict
 from analysis.table4 import load_records
 
-DEFAULT_ENDPOINT_DF = float('inf')
+DEFAULT_ENDPOINT_DF = None
 DEFAULT_SPLINE_DF = 4
 DEFAULT_MIN_VALID = 5
 SE_CONVENTION = ('question-clustered sandwich covariance (CR1-style) with item fixed effects '
@@ -39,8 +39,23 @@ SE_CONVENTION = ('question-clustered sandwich covariance (CR1-style) with item f
                  'explicit item dummies would; the normal reference is used for the interval')
 
 
+FINITE_COLUMNS = ('necessity', 'robustness', 'logp_gold_q', 'log_trace_len')
+
+
+def _require_finite(frame, columns=FINITE_COLUMNS):
+    """Reject inf in the outcome and control columns (NaN means missing)."""
+    for column in columns:
+        if column not in frame:
+            continue
+        values = pd.to_numeric(frame[column], errors='coerce').to_numpy(dtype=float)
+        if np.isinf(values).any():
+            raise ValueError(f'{column} must be finite (inf found); NaN means missing')
+
+
 def _df_fields(df):
-    infinite = df is None or not np.isfinite(df)
+    if df is None:
+        return {'df': None, 'reference': 'not_run'}
+    infinite = not np.isfinite(df)
     return {'df': None if infinite else float(df), 'reference': 'normal' if infinite else 't'}
 
 
@@ -111,29 +126,63 @@ def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
         'p_two_sided_normal': float(2 * stats.norm.sf(abs(signed))),
         'p_directional_normal': float(stats.norm.sf(signed)),
         'warnings': fit_warnings, 'fallback_attempts': failures}
-    # The manuscript does not specify the endpoint reference distribution; the
-    # default is the normal (df = inf) and the value used is always recorded.
+    # Appendix B.2 specifies t statistics but leaves their df unspecified.
     if endpoint_df is not None:
-        result['endpoint_test'] = endpoint_test(b[['s', 's2']].to_numpy(), covariance,
-            cells['s'].min(), cells['s'].max(), outcome, endpoint_df)
+        # A degenerate endpoint standard error must not discard the fitted beta2/se.
+        try:
+            result['endpoint_test'] = endpoint_test(b[['s', 's2']].to_numpy(), covariance,
+                cells['s'].min(), cells['s'].max(), outcome, endpoint_df)
+        except ValueError as exc:
+            result['endpoint_test'] = {'error': str(exc), **_df_fields(endpoint_df)}
     else:
-        result['endpoint_test'] = {'status': 'endpoint_df=None: endpoint test not run'}
+        result['endpoint_test'] = {'status': 'requires --endpoint-df: t reference df not specified in paper'}
     return result
 
 
-def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF):
+def _complete_items(frame, outcome, required_scales=None):
+    """Items observed at every required scale, plus the disclosure fields for the row.
+
+    The required grid is fixed before missing outcomes/controls are removed, so a
+    missing entire scale cannot redefine which questions are complete. Benchmarks
+    with no complete item are excluded from the fit; the disclosure names them.
+    """
+    columns = ['benchmark', 'question_id', 'scale_b', outcome, 'logp_gold_q', 'log_trace_len']
+    data = frame.dropna(subset=columns).copy()
+    sizes = set(frame['scale_b'].dropna()) if required_scales is None else set(required_scales)
+    data['_item'] = data['benchmark'].astype(str) + '/' + data['question_id'].astype(str)
+    observed = data.groupby(data['benchmark'].astype(str))['scale_b'].agg(set)
+    complete = data.groupby('_item')['scale_b'].agg(lambda values: set(values) == sizes)
+    data = data[data['_item'].isin(complete[complete].index)].reset_index(drop=True)
+    seen = sorted(frame['benchmark'].astype(str).unique())
+    included = sorted(data['benchmark'].astype(str).unique())
+    excluded = []
+    for benchmark in seen:
+        if benchmark in included:
+            continue
+        have = observed.get(benchmark, set())
+        reason = ('no non-missing rows for this outcome and controls' if not have else
+                  f'no item observed at every required scale; scales with data '
+                  f'{sorted(float(v) for v in have)}, missing '
+                  f'{sorted(float(v) for v in sizes - have)}')
+        excluded.append({'benchmark': benchmark, 'reason': reason})
+    n_total = int((frame['benchmark'].astype(str) + '/' + frame['question_id'].astype(str)).nunique())
+    n_used = int(data['_item'].nunique())
+    disclosure = {'required_scales': sorted(float(v) for v in sizes),
+                  'benchmarks_included': included, 'benchmarks_excluded': excluded,
+                  'n_items_total': n_total, 'n_items_dropped_incomplete': n_total - n_used}
+    if excluded:
+        disclosure['note'] = ('benchmarks excluded from this row (not observed at every '
+                              'required family scale): ' + ', '.join(e['benchmark'] for e in excluded)
+                              + '; the row describes only the included benchmarks')
+    return data, disclosure
+
+
+def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF, *, required_scales=None):
     """Item fixed effects by within transformation, with question-cluster covariance."""
     import statsmodels.api as sm
     from patsy import dmatrix
-    columns = ['benchmark', 'question_id', 'scale_b', outcome, 'logp_gold_q', 'log_trace_len']
-    data = frame.dropna(subset=columns).copy()
-    # Scales required of an item are those observed in its own benchmark (finite data),
-    # not the union over benchmarks of the pooled fit.
-    sizes = data.groupby('benchmark')['scale_b'].agg(set)
-    data['_item'] = data['benchmark'].astype(str) + '/' + data['question_id'].astype(str)
-    complete = data.groupby('_item').apply(
-        lambda g: set(g['scale_b']) == sizes[g['benchmark'].iloc[0]], include_groups=False)
-    data = data[data['_item'].isin(complete[complete].index)].reset_index(drop=True)
+    _require_finite(frame, (outcome, 'logp_gold_q', 'log_trace_len'))
+    data, disclosure = _complete_items(frame, outcome, required_scales)
     if data.empty:
         raise ValueError('no common items across all family scales')
     data['s'] = np.log(data['scale_b'])
@@ -156,8 +205,15 @@ def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF):
     # Count the absorbed item intercepts in the finite-sample correction.
     # This equals explicit item dummies with the same cluster covariance.
     correction = n_items/(n_items-1) * (len(data)-1)/residual_df
-    se = float(np.sqrt(fit.cov_params().loc['s2','s2'] * correction))
+    base_variance = fit.cov_params().loc['s2','s2']
+    se = float(np.sqrt(base_variance * correction))
+    # Alternative: item intercepts nested in the clusters are not counted (n-k).
+    nested_correction = n_items/(n_items-1) * (len(data)-1)/(len(data)-design_rank)
+    se_nested = float(np.sqrt(base_variance * nested_correction))
     coefficient = float(fit.params['s2'])
+    if not (np.isfinite(coefficient) and np.isfinite(se)):
+        raise ValueError(f'non-finite s2 coefficient or standard error '
+                         f'(coefficient={coefficient}, se={se})')
     interval = [float(coefficient - stats.norm.ppf(.975)*se), float(coefficient + stats.norm.ppf(.975)*se)]
     return {'n_rows': len(data), 'n_items': data['_item'].nunique(),
             'spline_df': spline_df, 'beta2': coefficient, 'se_beta2': se,
@@ -166,8 +222,10 @@ def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF):
             'finite_sample_correction': float(correction), 'absorbed_intercepts': n_items,
             'residual_df': int(residual_df), 'interval_reference': 'normal',
             'correction_convention': 'G/(G-1)*(n-1)/(n-item_intercepts-within_design_rank)',
-            'se_convention': SE_CONVENTION, 'design_columns': int(design.shape[1]),
-            'design_rank': design_rank}
+            'se_convention': SE_CONVENTION, 'se_nested_convention': se_nested,
+            'nested_correction_convention': 'G/(G-1)*(n-1)/(n-within_design_rank)',
+            'design_columns': int(design.shape[1]),
+            'design_rank': design_rank, **disclosure}
 
 
 def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLINE_DF,
@@ -175,6 +233,7 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
                  correctness_size=None, min_valid=DEFAULT_MIN_VALID):
     if (frame['scale_b'] <= 0).any():
         raise ValueError('scale_b must be positive')
+    _require_finite(frame)
     variants = {'full': frame}
     if 'leakage' in frame:
         variants['leakage_excluded'] = frame.loc[frame['leakage'].eq(False)]
@@ -204,9 +263,12 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
             for benchmark, part in [('pooled', group), *list(group.groupby('benchmark'))]:
                 for outcome in outcomes:
                     try:
-                        result = confidence_fit(part, outcome, spline_df)
+                        result = confidence_fit(part, outcome, spline_df,
+                                                required_scales=set(group['scale_b']))
                     except (ValueError, KeyError) as exc:
                         result = {'error': str(exc)}
+                        if outcome in part:
+                            result.update(_complete_items(part, outcome, set(group['scale_b']))[1])
                     adjusted.append(dict(family=family, benchmark=benchmark, outcome=outcome, **result))
     correctness = {'status':'select --correctness-covariance and --correctness-size to run the unspecified test convention'}
     if correctness_covariance is not None:
@@ -215,10 +277,12 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
     return {'mixed_effects': rows, 'confidence_adjustment': adjusted, 'correctness':correctness,
             'config': {'min_valid': min_valid, 'endpoint_df': _df_fields(endpoint_df)['df'],
                        'endpoint_df_reference': _df_fields(endpoint_df)['reference'],
-                       'endpoint_df_default': 'inf (normal reference)',
+                       'endpoint_df_default': 'not run until t reference df is supplied',
                        'spline_df': spline_df, 'spline_df_default': DEFAULT_SPLINE_DF,
                        'confidence_adjustment_status': adjustment_status,
-                       'se_convention': SE_CONVENTION}}
+                       'se_convention': SE_CONVENTION,
+                       'mixed_model_outcomes': 'raw, untruncated necessity/robustness '
+                           '(no 1st/99th percentile truncation, no min-max normalization)'}}
 
 
 def main(argv=None):
@@ -226,7 +290,7 @@ def main(argv=None):
     p.add_argument('--input', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--endpoint-df', type=float, default=DEFAULT_ENDPOINT_DF,
-                   help='endpoint t df; default inf = normal reference (not specified in paper)')
+                   help='endpoint t df; required to run endpoint tests; inf explicitly requests a normal sensitivity')
     p.add_argument('--spline-df', type=int, default=DEFAULT_SPLINE_DF,
                    help='df of the gold-logprob spline in the confidence control (chosen default)')
     p.add_argument('--skip-confidence-adjustment', action='store_true')

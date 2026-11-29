@@ -7,8 +7,8 @@ import pytest
 
 try:
     import sklearn  # noqa: F401
-except Exception as exc:  # missing or binary-incompatible install
-    pytest.skip(f"scikit-learn unusable: {exc}", allow_module_level=True)
+except ModuleNotFoundError as exc:  # only a missing package skips; a broken install must fail
+    pytest.skip(f"scikit-learn not installed: {exc}", allow_module_level=True)
 
 import pandas as pd
 
@@ -131,22 +131,30 @@ def test_assembled_tables_feed_every_analysis_cli(results, tmp_path):
     assert any(row["fit"] for row in fits["fits"]) and fits["subtask_bootstrap"]
 
 
+def _read(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 def test_values_come_from_the_expected_records(results, tmp_path):
     out = tmp_path / "tables"
     assemble.main(_full(results, out))
     tag = "fam-1b"
     base = results / "results"
-    val = json.loads((base / f"abl_sent_mmlu_{tag}_draw1" / "abl_sent.jsonl")
-                     .read_text().splitlines()[0])
-    mask = json.loads((base / f"kl_mask10_mmlu_{tag}" / "kl_mask10.jsonl")
-                      .read_text().splitlines()[0])
+    validation = _read(base / f"abl_sent_mmlu_{tag}_draw1" / "abl_sent.jsonl")
+    masks = {r["question_id"]: r for r in _read(base / f"kl_mask10_mmlu_{tag}" / "kl_mask10.jsonl")}
     records = pd.read_csv(out / "predictive_value.csv")
-    row = records[(records["model"] == "org/fam-1b")
-                  & (records["question_id"] == val["question_id"])].iloc[0]
-    assert row["R"] == pytest.approx(-mask["js_cot_cotm"])
-    assert row["p_intact_max"] == pytest.approx(max(val["top_probs_orig"].values()))
-    if val["is_correct_orig"]:
-        assert row["y"] == int(not val["is_correct_neg"])
+    records = records[records["model"] == "org/fam-1b"].set_index("question_id")
+    correct = [v for v in validation if v["is_correct_orig"]]
+    wrong = [v for v in validation if not v["is_correct_orig"]]
+    assert correct and wrong, "fixture must contain both intact-correct and intact-wrong items"
+    for val in validation:
+        row = records.loc[val["question_id"]]
+        assert row["R"] == pytest.approx(-masks[val["question_id"]]["js_cot_cotm"])
+        assert row["p_intact_max"] == pytest.approx(max(val["top_probs_orig"].values()))
+    for val in correct:
+        assert records.loc[val["question_id"], "y"] == int(not val["is_correct_neg"])
+    for val in wrong:
+        assert pd.isna(records.loc[val["question_id"], "y"])
     mass = pd.read_csv(out / "retained_mass.csv")
     assert {"intact", "question_only", "mask10_cot", "mask10_cot_m",
             "sent_neg", "sent_neg_draw1"} <= set(mass["condition"])
@@ -161,11 +169,14 @@ def test_ablation_robustness_comes_from_the_other_draw(results, tmp_path):
     assert assemble.main(args) == 0
     records = pd.read_csv(out / "predictive_value.csv")
     tag = "fam-1b"
-    first = json.loads((results / "results" / f"abl_sent_mmlu_{tag}" / "abl_sent.jsonl")
-                       .read_text().splitlines()[0])
-    row = records[(records["model"] == "org/fam-1b")
-                  & (records["question_id"] == first["question_id"])].iloc[0]
-    assert pd.isna(row["R"]) or row["R"] == pytest.approx(-first["js_para"])
+    base = results / "results"
+    first = {r["question_id"]: r for r in _read(base / f"abl_sent_mmlu_{tag}" / "abl_sent.jsonl")}
+    second = {r["question_id"]: r for r in _read(base / f"abl_sent_mmlu_{tag}_draw1" / "abl_sent.jsonl")}
+    disjoint = [q for q in first if not set(first[q]["sel_indices"]) & set(second[q]["sel_indices"])]
+    assert disjoint, "fixture needs items whose two draws select different sentences"
+    mine = records[records["model"] == "org/fam-1b"].set_index("question_id")
+    for qid in disjoint:
+        assert mine.loc[qid, "R"] == pytest.approx(-first[qid]["js_para"])
 
 
 def test_scale_tables_come_from_direct_and_mask10_runs(results, tmp_path):
@@ -247,7 +258,7 @@ def test_retained_mass_needs_no_feature_definitions(results, tmp_path):
     assert set(mass["family"]) == {"fam"}
 
 
-def test_identical_selections_leave_r_empty_in_predictive_tables(results, tmp_path, capsys):
+def test_independent_draws_can_select_identical_sentences(results, tmp_path, capsys):
     out = tmp_path / "tables"
     assemble.main(_args(results, out, "--validation-draw", "1", "--robustness", "neg",
                         "--robustness-draw", "0", "--agree-rate", str(results / "agree.csv"),
@@ -264,10 +275,12 @@ def test_identical_selections_leave_r_empty_in_predictive_tables(results, tmp_pa
     assert same
     empty = {(m, q) for m, q, r in zip(records["model"], records["question_id"], records["R"])
              if pd.isna(r)}
-    assert empty == same
+    assert not empty
+    for model, question in same:
+        assert records.loc[(records.model == model) & (records.question_id == question), "overlapping_selection"].all()
 
 
-def test_overlapping_selections_blank_r_and_count_is_reported(results, tmp_path, capsys):
+def test_overlapping_independent_selections_retain_r_and_report_flag(results, tmp_path, capsys):
     out = tmp_path / "tables"
     assemble.main(_args(results, out, "--validation-draw", "1", "--robustness", "neg",
                         "--robustness-draw", "0", "--agree-rate", str(results / "agree.csv"),
@@ -284,7 +297,10 @@ def test_overlapping_selections_blank_r_and_count_is_reported(results, tmp_path,
                     if set(draws[0][q]) & set(draws[1].get(q, []))}
     empty = {(m, q) for m, q, r in zip(records["model"], records["question_id"], records["R"])
              if pd.isna(r)}
-    assert empty == overlap
+    assert not empty
+    flagged = set(zip(records.loc[records.overlapping_selection, "model"],
+                      records.loc[records.overlapping_selection, "question_id"]))
+    assert flagged == overlap
     assert "share a selected sentence" in capsys.readouterr().err
 
 
@@ -342,3 +358,96 @@ def test_assembly_json_counts_error_kinds_per_model_and_benchmark(results, tmp_p
 
 def _reject(name):
     raise AssertionError(f"non-strict JSON constant {name}")
+
+
+# ---- review fixes: absent mask-10 record, emptied delete, MeasureError ----
+def _rewrite(path, edit):
+    rows = _read(path)
+    path.write_text("".join(json.dumps(edit(r)) + "\n" for r in rows if edit(r) is not None))
+
+
+def _assembly(out):
+    saved = json.loads((out / "assembly.json").read_text())
+    return {(r["source"], r["model"], r["benchmark"]): r for r in saved["error_only_items_by_error_kind"]}
+
+
+def test_missing_mask10_record_gives_empty_agree_rate_and_is_counted(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl"
+    dropped = _read(path)[0]["question_id"]
+    _rewrite(path, lambda r: None if r["question_id"] == dropped else r)
+    out = tmp_path / "out"
+    assert assemble.main(_args(copy, out, "--validation-draw", "1", "--robustness", "mask10",
+                               "--tables", "predictive_value")) == 0
+    table = pd.read_csv(out / "predictive_value.csv")
+    row = table[(table["model"] == "org/fam-1b") & (table["question_id"] == dropped)].iloc[0]
+    assert pd.isna(row["agree_rate"])
+    counted = _assembly(out)[("agree_rate", "org/fam-1b", "mmlu")]
+    assert counted["n_items"] == 1
+
+
+def test_error_free_mask10_record_without_agree_rate_is_still_a_hard_error(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl"
+    _rewrite(path, lambda r: {k: v for k, v in r.items() if k != "agree_rate"})
+    with pytest.raises(SystemExit, match="agree_rate"):
+        assemble.main(_args(copy, tmp_path / "o", "--validation-draw", "1",
+                            "--robustness", "mask10", "--tables", "predictive_value"))
+
+
+def test_gold_with_zero_probability_in_direct_record_is_counted_not_a_crash(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / "exp2_direct_mmlu_fam-1b" / "mmlu.jsonl"
+    victim = _read(path)[0]["question_id"]
+
+    def zero(r):
+        if r["question_id"] == victim:
+            gold = r["ground_truth"]
+            r = {**r, "top_probs": {**r["top_probs"], gold: 0.0}}
+        return r
+    _rewrite(path, zero)
+    out = tmp_path / "out"
+    assert assemble.main(_full(copy, out)) == 0
+    table = pd.read_csv(out / "predictive_value.csv")
+    row = table[(table["model"] == "org/fam-1b") & (table["question_id"] == victim)].iloc[0]
+    assert pd.isna(row["N"]) and pd.isna(row["logp_gold_q"])
+    assembly = _assembly(out)
+    assert assembly[("direct_predictive", "org/fam-1b", "mmlu")]["error_kinds"] == {"zero_tail_mass": 1}
+    assert assembly[("direct_scale", "org/fam-1b", "mmlu")]["error_kinds"] == {"zero_tail_mass": 1}
+
+
+# ---- guards for single-line faults ----
+def test_assembled_columns_use_natural_logs_and_the_declared_records(results, tmp_path):
+    import math
+    out = tmp_path / "tables"
+    assemble.main(_full(results, out))
+    records = pd.read_csv(out / "predictive_value.csv")
+    base = results / "results"
+    for model, size in MODELS.items():
+        tag = assemble.make_model_tag(model)
+        validation = {r["question_id"]: r for r in _read(base / f"abl_sent_mmlu_{tag}_draw1" / "abl_sent.jsonl")}
+        mine = records[records["model"] == model].set_index("question_id")
+        assert mine["log_size"].tolist() == pytest.approx([math.log(size)] * len(mine))
+        for qid, val in validation.items():
+            assert mine.loc[qid, "log_trace_len"] == pytest.approx(math.log(val["n_trace_tokens"]))
+            probs = [p for p in val["top_probs_orig"].values() if p > 0]
+            assert mine.loc[qid, "entropy_intact"] == pytest.approx(-sum(p * math.log(p) for p in probs))
+
+
+@pytest.mark.parametrize("tables,folder,file", [
+    (["predictive_value"], "exp2_direct_mmlu_fam-1b", "mmlu.jsonl"),
+    (["table4"], "exp2_direct_mmlu_fam-1b", "mmlu.jsonl"),
+])
+def test_direct_run_with_another_ground_truth_is_rejected(results, tmp_path, tables, folder, file):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / folder / file
+    other = {"A": "B", "B": "A"}
+    _rewrite(path, lambda r: {**r, "ground_truth": other[r["ground_truth"]]})
+    extra = (["--validation-draw", "1", "--robustness", "mask10", "--agree-rate", str(copy / "agree.csv")]
+             if tables == ["predictive_value"] else ["--subtask-field", "mmlu=subject"])
+    with pytest.raises(SystemExit, match="different ground truth"):
+        assemble.main(_args(copy, tmp_path / "o", "--tables", *tables, *extra))

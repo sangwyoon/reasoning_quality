@@ -104,26 +104,23 @@ def test_subtask_cells_count_questions_not_rows():
                                      robustness=-0.001 * sc * (i + 1) + 0.01 * i))
     df = pd.DataFrame(rows)
     boot = sf.subtask_bootstrap(df, 5, seed=0)
-    assert [b["n_subtasks"] for b in boot] == [2, 2]
-    assert [b["n_questions_counted"] for b in boot] == [9, 9]
+    assert [b["n_subtasks"] for b in boot] == [1, 1]
+    assert [b["n_questions_counted"] for b in boot] == [5, 5]
 
 
-def test_bootstrap_uses_the_tabulated_estimand_on_the_full_sample():
+def test_bootstrap_uses_raw_subtask_means_on_the_full_sample():
     df = _two_benchmarks()
-    norm = sf._normalized(df)
-    arrays = sf._subtask_arrays(norm[norm["family"] == "fam"], "necessity")
+    arrays = sf._subtask_arrays(df[df["family"] == "fam"], "necessity")
     scales, curve = sf._replicate_curve(arrays, None)
-    tab = sf.means_from_records(df)
-    tab = tab[(tab["measure"] == "necessity")]
-    pooled = tab.groupby("scale_b")["mean"].mean()
+    cells = df.groupby(['benchmark', 'subtask', 'scale_b']).necessity.mean()
+    pooled = cells.groupby('scale_b').mean()
     np.testing.assert_allclose(scales, pooled.index.to_numpy())
     np.testing.assert_allclose(curve, pooled.to_numpy())
 
 
-def test_bootstrap_is_stratified_by_benchmark():
+def test_bootstrap_draws_from_all_family_subtasks_in_one_call():
     df = _two_benchmarks()
-    norm = sf._normalized(df)
-    arrays = sf._subtask_arrays(norm[norm["family"] == "fam"], "necessity")
+    arrays = sf._subtask_arrays(df[df["family"] == "fam"], "necessity")
     assert sorted(arrays) == ["b0", "b1"]
     assert arrays["b0"]["sums"].shape[0] == 3 and arrays["b1"]["sums"].shape[0] == 6
 
@@ -137,16 +134,16 @@ def test_bootstrap_is_stratified_by_benchmark():
             return self.rng.integers(low, high, size=size)
     spy = Spy()
     sf._replicate_curve(arrays, spy)
-    assert spy.sizes == [(3, 3), (6, 6)]
+    assert spy.sizes == [(9, 9)]
 
 
 def test_bootstrap_output_is_labelled_and_config_recorded():
     rep = sf.build_report(_two_benchmarks(), n_boot=20, seed=1)
     cfg = rep["config"]
-    assert "min_valid_obs" not in cfg and cfg["decimals"] == sf.table4.DEFAULT_DECIMALS
-    assert cfg["bootstrap_stratified_by"] == "benchmark"
+    assert cfg['min_valid_obs'] == 5 and cfg["decimals"] == sf.table4.DEFAULT_DECIMALS
+    assert cfg["bootstrap_stratified_by"] is None
     for b in rep["subtask_bootstrap"]:
-        assert b["outcome_scale"].startswith("normalized")
+        assert b["outcome_scale"].startswith("raw")
         assert b["n_subtasks_by_benchmark"] == {"b0": 3, "b1": 6} and b["n_subtasks"] == 9
 
 
@@ -156,15 +153,14 @@ def test_bootstrap_without_any_valid_cell():
     assert all(b["n_valid"] == 0 and b["frac_expected_curvature"] is None for b in boot)
 
 
-def test_full_sample_bootstrap_curve_equals_tabulated_means_with_tiny_subtasks():
+def test_small_subtasks_are_excluded_from_bootstrap_but_not_table4_descriptives():
     df = make_records(n_q=14, n_sub=4, noise=0.02)  # 3-4 questions per subtask
-    arrays = sf._subtask_arrays(sf._normalized(df), "necessity")
+    arrays = sf._subtask_arrays(df, "necessity")
     scales, curve = sf._replicate_curve(arrays, None)
     means = sf.means_from_records(df)
     tab = means[means["measure"] == "necessity"].sort_values("scale_b")
-    assert np.allclose(scales, tab["scale_b"].to_numpy())
-    assert np.allclose(curve, tab["mean"].to_numpy())
-    assert arrays["b0"]["n_questions"] == 14
+    assert arrays == {} and not len(scales) and not len(curve)
+    assert len(tab) == len(SCALES)
 
 
 def test_pooled_fit_includes_benchmark_with_fewer_scales():
@@ -220,8 +216,8 @@ def test_balanced_pool_has_no_sensitivity_row():
 
 
 def test_bootstrap_rows_carry_composition_and_common_scale_fraction():
-    a = make_records(n_q=12, n_sub=4, noise=0.02)
-    b = make_records(n_q=12, n_sub=4, noise=0.02, seed=3).assign(benchmark="b1")
+    a = make_records(n_q=20, n_sub=4, noise=0.02)
+    b = make_records(n_q=20, n_sub=4, noise=0.02, seed=3).assign(benchmark="b1")
     b = b[b.scale_b != 16.0]
     rep = sf.build_report(pd.concat([a, b]), n_boot=10, seed=1)
     for row in rep["subtask_bootstrap"]:
@@ -259,3 +255,33 @@ def test_bootstrap_composition_uses_identity_not_count():
     comp = sf._bootstrap_composition(arrays)
     assert comp["composition_varies"] is True
     assert list(comp["common_mask"]) == [False, False]
+
+
+def test_means_input_ignores_table4_no_usable_questions_rows():
+    means = _means()
+    empty = dict(family="fam", benchmark="b_empty", scale_b=float("nan"),
+                 measure="necessity", mean=float("nan"))
+    with_empty = pd.concat([means, pd.DataFrame([empty])], ignore_index=True)
+    a = sf.fits_from_means(means)
+    b = sf.fits_from_means(with_empty)
+    assert a == b
+    pooled = [r for r in b if r["benchmark"] == "pooled_equal_weight"][0]
+    assert pooled["n_benchmarks_in_family"] == 2
+    assert not pooled["composition_varies"]
+
+
+def test_load_input_accepts_table4_json_rows(tmp_path):
+    from analysis import table4
+    rows = sf.means_from_records(make_records(n_q=20))
+    payload = {"config": {}, "rows": rows.to_dict(orient="records")}
+    path = tmp_path / "table4.json"
+    path.write_text(json.dumps(payload))
+    loaded = sf.load_input(path)
+    assert {"family", "benchmark", "scale_b", "measure", "mean"} <= set(loaded.columns)
+    assert len(loaded) == len(rows)
+
+
+def test_config_records_truncation_percentiles():
+    from analysis import table4
+    cfg = sf.build_report(_means(), n_boot=1)["config"]
+    assert cfg["truncation_percentiles"] == list(table4.TRUNC_PCT)

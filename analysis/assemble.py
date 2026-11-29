@@ -28,7 +28,10 @@ Column definitions of ``predictive_value`` and ``flagging``:
 * ``R`` (``robustness``): ``-JS``, so higher means more robust; the JS is chosen
   by ``--robustness``: ``mask10`` is ``js_cot_cotm`` of the mask-10% run;
   ``para``/``neg``/``del``/``mask`` is ``js_<name>`` of the sentence ablation run
-  of ``--robustness-draw``, which must differ from the validation draw;
+  of ``--robustness-draw``, which must differ from the validation draw. For ``del``
+  an item whose deletion removed every sentence retains its measured R and a
+  ``delete_empties_trace`` flag. Independently sampled edits may overlap; their
+  measured R is retained with an ``overlapping_selection`` flag;
 * ``log_trace_len``: natural log of the trace's whitespace-token count;
 * ``family``, ``scale_b`` (billions of parameters) and ``log_size``
   (natural log of ``scale_b``): from ``--models``;
@@ -36,7 +39,13 @@ Column definitions of ``predictive_value`` and ``flagging``:
   label equals the intact-trace prediction of that run (with ``--n_probes 1``,
   the runner default, 0 or 1). ``--agree-rate`` supplies a legacy table instead:
   every row then comes from that table, the recorded values are not read, and a
-  row without a value there is an error.
+  row without a value there is an error. An item without an error-free mask-10%
+  record has an empty ``agree_rate`` (counted under ``agree_rate`` in
+  ``assembly.json``; ``predictive_value.prepare`` drops such rows); an error-free
+  record lacking the field is an error;
+* a multiple-choice direct record whose gold label has no usable probability
+  (``MeasureError``, e.g. ``zero_tail_mass``) is an error-only item for the question-only
+  columns: they stay empty and the kind is counted under ``direct_predictive`` / ``direct_scale``.
 
 ``predictive_value`` and ``flagging`` cover multiple-choice benchmarks only:
 ``p_intact_max``, ``entropy_intact``, ``p_q_max`` and ``correct_qonly`` are not
@@ -117,32 +126,55 @@ def load_models(path: str) -> dict:
     return models
 
 
-def question_only(results: Path, benchmark: str, tag: str) -> dict:
-    """question_id -> question-only columns from the direct run."""
+def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | None = None) -> dict:
+    """question_id -> question-only columns from the direct run.
+
+    A multiple-choice record whose gold label has no usable probability (a
+    ``MeasureError``, e.g. ``zero_tail_mass``) is an error-only item: it is left
+    out and its ``kind`` is added to ``rejected``."""
     if benchmark in OPEN_DIRECT:
         folder, key = OPEN_DIRECT[benchmark]
         records, _ = read_records(results / folder.format(tag=tag))
         return {q: {"logp_gold_q": -r[key]} for q, r in records.items()}
     records, _ = read_records(results / f"exp2_direct_{benchmark}_{tag}")
-    return {q: {
-        "ground_truth": r["ground_truth"],
-        "p_q_max": max(r["top_probs"].values()),
-        "correct_qonly": int(r["predicted"] == r["ground_truth"]),
-        "logp_gold_q": -measures.kl_onehot_choice(r["top_probs"], r["ground_truth"]),
-    } for q, r in records.items()}
+    out = {}
+    for q, r in records.items():
+        try:
+            logp_gold_q = -measures.kl_onehot_choice(r["top_probs"], r["ground_truth"])
+        except measures.MeasureError as exc:
+            if rejected is not None:
+                rejected[exc.kind] += 1
+            continue
+        out[q] = {"ground_truth": r["ground_truth"],
+                  "p_q_max": max(r["top_probs"].values()),
+                  "correct_qonly": int(r["predicted"] == r["ground_truth"]),
+                  "logp_gold_q": logp_gold_q}
+    return out
 
 
 def negate(value):
     return None if value is None else -value
 
 
+def deletion_empties_trace(record: dict) -> bool:
+    """True when the deletion removed every sentence (flag, else all sentences selected)."""
+    flag = record.get("delete_empties_trace")
+    if flag is not None:
+        return bool(flag)
+    n = record.get("n_sentences")
+    return bool(n) and record.get("n_sent_perturbed") == n
+
+
 def robustness_values(results: Path, benchmark: str, tag: str, args) -> dict:
-    """question_id -> (R = -JS, selected sentence indices or None)."""
+    """question_id -> (R = -JS, selected sentence indices or None, deletion emptied the
+    trace). R is retained in every case; the emptied flag only applies to ``--robustness
+    del`` and is carried as the ``delete_empties_trace`` column."""
     if args.robustness == "mask10":
         records, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
-        return {q: (negate(r["js_cot_cotm"]), None) for q, r in records.items()}
+        return {q: (negate(r["js_cot_cotm"]), None, False) for q, r in records.items()}
     records, _ = read_records(ablation_dir(results, benchmark, tag, args.robustness_draw))
-    return {q: (negate(r[f"js_{args.robustness}"]), r["sel_indices"])
+    return {q: (negate(r[f"js_{args.robustness}"]), r["sel_indices"],
+                args.robustness == "del" and deletion_empties_trace(r))
             for q, r in records.items()}
 
 
@@ -171,6 +203,13 @@ def note_failures(failures, source: str, model: str, benchmark: str, failed: dic
         failures.setdefault((source, model, benchmark), Counter()).update(failed.values())
 
 
+def note_counts(failures, source: str, model: str, benchmark: str, counts: Counter,
+                always: bool = False) -> None:
+    """Add ``counts`` (kind -> n) under ``source``; ``always`` records an empty entry too."""
+    if failures is not None and (counts or always):
+        failures.setdefault((source, model, benchmark), Counter()).update(counts)
+
+
 def failure_report(failures: dict) -> list:
     return [dict(source=source, model=model, benchmark=benchmark, error_kinds=dict(sorted(c.items())),
                  n_items=sum(c.values()))
@@ -183,40 +222,56 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args, failu
     validation, failed = read_records(
         ablation_dir(results, benchmark, tag, args.validation_draw))
     note_failures(failures, "predictive", model, benchmark, failed)
-    direct = question_only(results, benchmark, tag)
+    rejected = Counter()
+    direct = question_only(results, benchmark, tag, rejected)
+    note_counts(failures, "direct_predictive", model, benchmark, rejected)
     robust = robustness_values(results, benchmark, tag, args)
     probes = {}
     if not args.agree_rate:
         probes, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
     rows, overlapping = [], 0
+    n_no_probe, n_emptied = 0, 0
     for qid, record in validation.items():
         q = dict(direct.get(qid, {}))
         gold = q.pop("ground_truth", record["ground_truth"])
         if gold != record["ground_truth"]:
             raise SystemExit(f"{model} {benchmark} {qid}: direct and ablation runs "
                              "have different ground truth")
-        r_value, indices = robust.get(qid, (None, None))
-        # R is blanked when the two draws edited any common sentence, not only all of them.
+        r_value, indices, emptied = robust.get(qid, (None, None, False))
+        # Retain measured empty-trace deletions in the matched sample.
+        n_emptied += emptied
+        # R is retained; the row is flagged when the two draws edited any common sentence,
+        # not only all of them (``overlapping_selection``).
         same = indices is not None and bool(set(indices) & set(record["sel_indices"]))
         overlapping += same
         row = {"question_id": qid, "model": model, "family": meta["family"],
                "benchmark": benchmark, "scale_b": float(meta["size_b"]),
                "log_size": math.log(float(meta["size_b"])), "R": r_value,
-               "overlapping_selection": same,
+               "overlapping_selection": same, "delete_empties_trace": emptied,
                **intact_columns(record, benchmark), **q}
         if not args.agree_rate:
-            probe_record = probes.get(qid, {})
-            if "agree_rate" not in probe_record:
+            probe_record = probes.get(qid)
+            if probe_record is None:
+                # No error-free mask-10% record: counted, and prepare drops the empty row.
+                n_no_probe += 1
+                row["agree_rate"] = None
+            elif "agree_rate" not in probe_record:
                 raise SystemExit(f"{model} {benchmark} {qid}: mask probes lack agree_rate; "
                                  "rerun masking with --n_probes or supply a legacy --agree-rate table")
-            row["agree_rate"] = probe_record["agree_rate"]
+            else:
+                row["agree_rate"] = probe_record["agree_rate"]
         row["N"] = (row["logp_gold_intact"] - row["logp_gold_q"]
                     if "logp_gold_q" in row else None)
         rows.append(row)
+    note_counts(failures, "agree_rate", model, benchmark,
+                Counter({"no_error_free_mask10_record": n_no_probe} if n_no_probe else {}),
+                always=bool(failures is not None and not args.agree_rate))
     print(f"{model} {benchmark}: {len(rows)} items; {len(failed)} with only error records {dict(Counter(failed.values()))}; "
           f"{sum(q not in direct for q in validation)} without direct run; "
           f"{sum(q not in robust for q in validation)} without R; "
-          f"{overlapping} where the two draws share a selected sentence (R left empty in predictive tables)", file=sys.stderr)
+          f"{overlapping} where the two draws share a selected sentence (measured R retained); "
+          f"{n_emptied} where the deletion emptied the trace (measured R retained); "
+          f"{n_no_probe} without an error-free mask-10% record (agree_rate left empty)", file=sys.stderr)
     return rows
 
 
@@ -225,7 +280,9 @@ def scale_rows(results: Path, model: str, meta: dict, benchmark: str, failures=N
     tag = make_model_tag(model)
     masked, failed = read_records(results / f"kl_mask10_{benchmark}_{tag}")
     note_failures(failures, "scale", model, benchmark, failed)
-    direct = question_only(results, benchmark, tag)
+    rejected = Counter()
+    direct = question_only(results, benchmark, tag, rejected)
+    note_counts(failures, "direct_scale", model, benchmark, rejected)
     rows = []
     for qid, record in masked.items():
         q = direct.get(qid, {})
@@ -368,8 +425,10 @@ def build_tables(args, failures=None) -> dict:
     if confidence:
         frame = pd.DataFrame([row for cell in cells for row in item_rows(results, *cell, args, failures)])
         records = add_agree_rate(frame, args.agree_rate) if args.agree_rate else frame
-        records.loc[records["overlapping_selection"], "R"] = float("nan")
-        records = records.reindex(columns=list(pv.REQUIRED_COLUMNS))
+        # Independent draws may select the same sentence. Preserve measured
+        # robustness and record overlap/empty deletion without dropping rows.
+        records = records.reindex(columns=list(pv.REQUIRED_COLUMNS) +
+            ['overlapping_selection', 'delete_empties_trace'])
         tables.update({t: records for t in confidence})
     scale = [t for t in args.tables if t in SCALE_TABLES]
     if scale:

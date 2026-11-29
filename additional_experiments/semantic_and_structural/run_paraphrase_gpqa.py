@@ -21,6 +21,7 @@ from paraphrase import (
     select_steps_to_paraphrase,
 )
 from llm_client import create_client, make_model_tag, check_reasoning_support
+import cot_records
 import measures
 
 load_dotenv()
@@ -120,9 +121,9 @@ def load_cot_results(cot_dir: Path) -> dict:
             for line in f:
                 try:
                     rec = json.loads(line)
-                    cot_map[rec["question_id"]] = rec
                 except json.JSONDecodeError:
                     continue
+                cot_records.add_cot_record(cot_map, rec)
     return cot_map
 
 
@@ -240,11 +241,9 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
     global paraphraser
     client = create_client(PROVIDER)
 
-    latex_tag = "" if protect_latex else "_nolatex"
-
     if paraphrase_mode == "mask":
         paraphraser = None
-        mode_label = f"mask_k{int(mask_ratio * 100)}{latex_tag}"
+        mode_label = f"mask_k{int(mask_ratio * 100)}"
     elif paraphrase_mode == "llm":
         from openai import OpenAI
         paraphraser = LLMParaphraser(client=OpenAI(), model=PARAPHRASE_MODEL)
@@ -260,7 +259,7 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
 
     mtag = make_model_tag(model)
     if paraphrase_mode == "mask":
-        output_dir = Path("results") / f"exp3_mask_k{int(mask_ratio * 100)}{latex_tag}_gpqa_{mtag}"
+        output_dir = Path("results") / f"exp3_mask_k{int(mask_ratio * 100)}_gpqa_{mtag}"
     elif paraphrase_mode == "llm":
         output_dir = Path("results") / f"exp3_paraphrase_llm_n{num_paraphrase}_gpqa_{mtag}"
     else:

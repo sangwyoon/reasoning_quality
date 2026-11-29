@@ -39,6 +39,7 @@ DEFAULT_BUDGETS = (0.05, 0.10, 0.20)
 DEFAULT_N_BOOT = 1000
 DEFAULT_SEED = 0
 DEFAULT_C = 1.0
+LOGISTIC_MAX_ITER = 5000
 CI_LEVEL = 95.0
 
 
@@ -79,7 +80,7 @@ def fit_logistic_risk(train: pd.DataFrame, test: pd.DataFrame, conf_kind: str,
     def feats(d):
         return np.column_stack([d["N"].to_numpy(float), d["R"].to_numpy(float),
                                 confidence_risk(d, conf_kind)])
-    pipe = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=5000))
+    pipe = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=LOGISTIC_MAX_ITER))
     pipe.fit(feats(train), train["y"].to_numpy())
     return pipe.predict_proba(feats(test))[:, 1]
 
@@ -129,7 +130,11 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
                               if n_dropped < len(reps) else None)})
     return {"data": info,
             "config": {"seed": seed, "test_frac": test_frac, "n_boot": n_boot,
-                       "confidence": confidence, "ci_level": CI_LEVEL},
+                       "confidence": confidence, "ci_level": CI_LEVEL,
+                       "logistic_C": DEFAULT_C, "logistic_max_iter": LOGISTIC_MAX_ITER,
+                       "train_rows": int(len(train)),
+                       "train_questions": len(train_ids),
+                       "train_failure_prevalence": float(train["y"].mean())},
             "heldout_rows": int(len(test)), "heldout_positives": int(y.sum()),
             "heldout_question_ids": test_ids, "budgets": rows}
 
@@ -141,6 +146,10 @@ def render_markdown(report: dict) -> str:
              f"rows flagged; precision = share of flagged rows with y=1. The interval is a {report['config']['ci_level']:g}% "
              f"percentile cluster bootstrap over held-out questions for "
              f"(logistic - confidence), conditional on the fitted model.", "",
+             f"Sentence-edit flags among y-defined rows: overlapping_selection "
+             f"{report['data'].get('rows_overlapping_selection')}, delete_empties_trace "
+             f"{report['data'].get('rows_delete_empties_trace')} (None: column absent); "
+             f"drop_overlapping={report['data'].get('drop_overlapping', False)}.", "",
              "| budget | flagged rows | precision (confidence) | precision "
              "(logistic N, R, confidence) | catch (confidence) | catch (logistic "
              "N, R, confidence) | difference | interval |",
@@ -174,12 +183,15 @@ def parse_args(argv=None):
                    default=list(DEFAULT_BUDGETS))
     p.add_argument("--confidence", choices=["p_intact_max", "entropy"],
                    default="p_intact_max")
+    p.add_argument("--drop-overlapping", action="store_true",
+                   help="drop rows flagged overlapping_selection before fitting "
+                        "(default: keep, counted in the report)")
     return p.parse_args(argv)
 
 
 def main(argv=None) -> int:
     a = parse_args(argv)
-    data, info = pv.prepare(pv.load_records(a.input))
+    data, info = pv.prepare(pv.load_records(a.input), drop_overlapping=a.drop_overlapping)
     report = build_report(data, info, tuple(a.budgets), a.seed, a.test_frac,
                           a.n_boot, a.confidence)
     write_outputs(report, Path(a.out))

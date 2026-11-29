@@ -190,19 +190,41 @@ def select_sentences(
     return sorted(rng.sample(range(n_sentences), k))
 
 
+# A genuine preamble is one short line ending in a colon that talks about the edit itself and
+# starts like HEAD's set: "Here is the paraphrased sentence:", "Sure, here you go:", "The inverted
+# version:". "Here are the two scenarios to consider:" and "Rewriting the equation gives:" are
+# content and are kept.
+_META_WORDS = r"(?:paraphras\w*|invert\w*|invers\w*|rewrit\w*|revis\w*|version|sentence|statement|edit\w*)"
 _PREAMBLE = re.compile(
-    r"(?is)^\s*(?:sure|certainly|okay|ok|here(?:'s| is| are)|the (?:paraphrased|inverted|rewritten|revised)|"
-    r"paraphrase[d]?|inverted|revised|rewritten)\b[^\n]*:[ \t]*\n"
+    r"(?is)^\s*(?P<lead>"
+    r"(?:sure|certainly|okay|ok)\b[^\n]*"
+    rf"|here(?:'s| is| are)\b[^\n]*?\b{_META_WORDS}\b[^\n]*"
+    r"|the (?:paraphrased|inverted|rewritten|revised)\b[^\n]*"
+    r"|(?:paraphrased?|inverted|revised|rewritten)\b[^\n]*"
+    r"):[ \t]*\n"
 )
-_QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’", "`": "`"}
+_PREAMBLE_MAX_CHARS = 80
+_QUOTE_PAIRS = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "`": "`"}
 
 
-def clean_response(text: str) -> str:
-    """Strip a separate leading preamble line ("Here is ...:" + newline) and wrapper quotes."""
+def _opening_words(text: str, n: int = 2) -> List[str]:
+    return re.findall(r"[a-z']+", text.lower())[:n]
+
+
+def clean_response(text: str, source: Optional[str] = None) -> str:
+    """Strip a separate leading preamble line ("Here is the paraphrase:" + newline) and wrapper quotes.
+
+    The preamble is removed only if it is one short line about the edit itself, text remains
+    after it, and the source sentence does not itself begin with the same words; otherwise the
+    response is kept whole (real content is never deleted).
+    """
     out = text.strip()
-    stripped = _PREAMBLE.sub("", out, count=1).strip()
-    if stripped:
-        out = stripped
+    match = _PREAMBLE.match(out)
+    if match and len(match.group("lead")) <= _PREAMBLE_MAX_CHARS:
+        rest = out[match.end():].strip()
+        same_start = source is not None and _opening_words(source) == _opening_words(match.group("lead"))
+        if rest and not same_start:
+            out = rest
     while (len(out) >= 2 and _QUOTE_PAIRS.get(out[0]) == out[-1]
            and out[0] not in out[1:-1] and out[-1] not in out[1:-1]):
         out = out[1:-1].strip()
@@ -223,7 +245,7 @@ def make_llm_edit(llm: Callable[[str], str], instruction: str) -> Callable[[str]
             raise EditError(f"LLM editor failed on sentence {sentence!r}: {exc}") from exc
         if not isinstance(raw, str):
             raise EditError(f"LLM editor returned {type(raw).__name__}, expected str")
-        cleaned = clean_response(raw)
+        cleaned = clean_response(raw, source=sentence)
         if not cleaned:
             raise EditError(f"LLM editor returned an empty response for sentence {sentence!r}")
         return cleaned
@@ -402,7 +424,10 @@ def build_perturbation_set(
 
 
 def make_anthropic_editor(client, model: str, max_tokens: int) -> Callable[[str], str]:
-    """Wrap an Anthropic client as ``llm(prompt) -> str``; refusals and cut-offs raise."""
+    """Wrap an Anthropic client as ``llm(prompt) -> str``; refusals and cut-offs raise.
+
+    No temperature is sent (the editor and leakage auditor use the provider default).
+    """
 
     def llm(prompt: str) -> str:
         resp = client.messages.create(

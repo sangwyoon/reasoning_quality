@@ -63,7 +63,10 @@ def test_scale_fits_and_table4_and_retained_mass_writers_are_strict(tmp_path):
 
 
 def test_predictive_regime_and_flagging_writers_are_strict(tmp_path):
-    pytest.importorskip("sklearn")
+    try:
+        import sklearn  # noqa: F401
+    except ModuleNotFoundError as exc:  # only a missing package skips
+        pytest.skip(f"scikit-learn not installed: {exc}")
     from analysis import flagging as fl
     from analysis import predictive_value as pv
     from analysis import regimes

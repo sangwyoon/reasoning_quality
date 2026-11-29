@@ -57,13 +57,13 @@ def test_confidence_adjustment_keeps_common_question_composition():
     assert result['n_rows'] == 29*4
 
 
-def test_pooled_confidence_fit_uses_per_benchmark_scale_sets():
+def test_pooled_confidence_fit_uses_common_family_scale_set():
     a = fixture_data()
     b = fixture_data().assign(benchmark='b2', question_id=lambda d: 'x' + d['question_id'])
     b = b[b['scale_b'] != 27.]
     result = confidence_fit(pd.concat([a, b]), 'necessity', 4)
-    assert result['n_items'] == 60
-    assert result['n_rows'] == 30*4 + 30*3
+    assert result['n_items'] == 30
+    assert result['n_rows'] == 30*4
 
 
 def test_main_writes_confidence_adjustment_json(tmp_path):
@@ -111,7 +111,7 @@ def _strict_json(path):
     return json.loads(path.read_text(), parse_constant=refuse)
 
 
-def test_defaults_run_endpoint_and_confidence_control_and_record_them(tmp_path):
+def test_endpoint_requires_explicit_df_and_confidence_control_runs(tmp_path):
     from analysis import inference
     path = tmp_path / 'items.csv'
     multi_subtask_data().to_csv(path, index=False)
@@ -121,11 +121,10 @@ def test_defaults_run_endpoint_and_confidence_control_and_record_them(tmp_path):
     pooled = next(r for r in report['mixed_effects']
                   if r['benchmark'] == 'pooled' and r['subset'] == 'full')
     test = pooled['endpoint_test']
-    assert len(test['endpoints']) == 2
-    assert test['df'] is None and test['reference'] == 'normal'
+    assert 'requires --endpoint-df' in test['status']
     assert report['confidence_adjustment'] and 'beta2' in report['confidence_adjustment'][0]
     cfg = report['config']
-    assert cfg['endpoint_df'] is None and cfg['endpoint_df_reference'] == 'normal'
+    assert cfg['endpoint_df'] is None and cfg['endpoint_df_reference'] == 'not_run'
     assert cfg['spline_df'] == inference.DEFAULT_SPLINE_DF
     assert cfg['min_valid'] == inference.DEFAULT_MIN_VALID
     assert report['confidence_adjustment'][0]['se_convention']
@@ -188,3 +187,42 @@ def test_endpoint_df_rejects_nan_and_nonpositive(tmp_path, bad):
     fixture_data().to_csv(path, index=False)
     with pytest.raises(SystemExit):
         inference.main(['--input', str(path), '--out', str(tmp_path / 'o'), f'--endpoint-df={bad}'])
+
+
+# ---- review fixes: non-finite inputs, non-finite coefficients, SE convention ----
+from analysis.inference import build_report
+
+
+@pytest.mark.parametrize('column', ['necessity', 'robustness', 'logp_gold_q', 'log_trace_len'])
+def test_build_report_rejects_infinite_values(column):
+    data = fixture_data().assign(robustness=0.5)
+    data.loc[3, column] = np.inf
+    with pytest.raises(ValueError, match='finite'):
+        build_report(data)
+
+
+def test_confidence_fit_raises_when_coefficient_is_not_finite(monkeypatch):
+    import statsmodels.regression.linear_model as lm
+    real = lm.RegressionResultsWrapper.cov_params
+
+    def nan_cov(self, *a, **k):
+        out = real(self, *a, **k)
+        return out * np.nan
+    monkeypatch.setattr(lm.RegressionResultsWrapper, 'cov_params', nan_cov)
+    with pytest.raises(ValueError, match='non-finite'):
+        confidence_fit(fixture_data(), 'necessity', 4)
+
+
+def test_confidence_fit_reports_nested_convention_se_next_to_default():
+    r = confidence_fit(fixture_data(), 'necessity', 4)
+    g, n, k = r['n_items'], r['n_rows'], r['design_rank']
+    ratio = r['se_nested_convention'] / r['se_beta2']
+    default_corr = g / (g - 1) * (n - 1) / r['residual_df']
+    nested_corr = g / (g - 1) * (n - 1) / (n - k)
+    assert ratio == pytest.approx(np.sqrt(nested_corr / default_corr), rel=1e-9)
+    assert r['se_nested_convention'] < r['se_beta2']
+
+
+def test_report_config_records_raw_untruncated_mixed_model_outcomes():
+    cfg = build_report(fixture_data().assign(robustness=0.5), outcomes=('necessity',))['config']
+    assert 'untruncated' in cfg['mixed_model_outcomes']

@@ -133,6 +133,14 @@ def test_cli_records_explicit_model_and_bootstrap_settings(tmp_path):
     assert report['preparation']['rows_used'] == 160
     assert report['panel_d_adjusted_regimes']['counts']['heldout_rows'] == 32
     assert report['panel_d_adjusted_regimes']['bootstrap_seed'] == 13+104729
+    assert report['panel_d_adjusted_regimes']['baseline'] == 'B'
+    assert report['panel_d_adjusted_regimes']['baseline_role'] == 'manuscript_panel_d'
+    assert 'extrapolate' not in report['panel_d_adjusted_regimes']['ci_note']
+
+
+def test_cli_accepts_explicit_probability_extension():
+    args = regimes.parse_args(['--input', 'input.csv', '--out', 'output', '--baseline', 'B*'])
+    assert args.baseline == 'B*'
 
 
 def test_legacy_overrides_and_invalid_inputs():

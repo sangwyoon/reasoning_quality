@@ -9,60 +9,6 @@ from openai import OpenAI
 
 
 # ---------------------------------------------------------------------------
-# 0. Remove final answer from reasoning
-# ---------------------------------------------------------------------------
-
-# Pattern for final answer (matched only in last 40%)
-_ANSWER_INDICATOR_PATTERNS = [
-    # --- separator followed by answer block
-    r'\n-{3,}\s*\n+\s*(?:#{1,4}\s*)?\*{0,2}(?:Final\s+)?(?:Answer|Choice)\s*:',
-    # ### Final answer: / ## Final Answer: (markdown header)
-    r'\n+\s*#{1,4}\s*(?:Final\s+)?[Aa]nswer\s*:',
-    # **Final answer: X** or **Final answer:**
-    r'\n+\s*\*{0,2}Final\s+(?:answer|choice)\s*:?\s*\*{0,2}',
-    # **Answer: X** or **Answer:**
-    r'\n+\s*\*{0,2}Answer\s*:\s*\*{0,2}',
-    # **Correct answer/choice: X**
-    r'\n+\s*\*{0,2}Correct\s+(?:answer|choice|option)\s*:\s*\*{0,2}',
-    # Therefore, the correct answer/choice is
-    r'\n+\s*\*{0,2}Therefore,?\s+the\s+(?:correct\s+|best\s+|most\s+appropriate\s+)?(?:answer|choice|option)\s+is\b',
-    # The best/correct answer is
-    r'\n+\s*\*{0,2}[Tt]he\s+(?:correct|best|most\s+appropriate)\s+(?:answer|choice|option)\s+is\b',
-]
-
-
-def strip_final_answer(reasoning: str) -> tuple:
-    """Remove final answer section from end of reasoning text.
-
-    Removes explicit answers like "**Answer: C**", "**Final answer: D. text**"
-    from the end of model-generated reasoning to prevent answer leakage.
-
-    Returns:
-        (stripped_reasoning, removed_part)
-    """
-    text = reasoning.rstrip()
-    if not text:
-        return text, ""
-
-    threshold = len(text) * 0.4  # Match only in last 60%
-
-    last_pos = -1
-    for pat in _ANSWER_INDICATOR_PATTERNS:
-        for m in re.finditer(pat, text, re.IGNORECASE):
-            if m.start() >= threshold and m.start() > last_pos:
-                last_pos = m.start()
-
-    if last_pos > 0:
-        stripped = text[:last_pos].rstrip()
-        # Remove trailing --- separator
-        stripped = re.sub(r'\n-{3,}\s*$', '', stripped).rstrip()
-        removed = text[last_pos:]
-        return stripped, removed
-
-    return text, ""
-
-
-# ---------------------------------------------------------------------------
 # 1. Split reasoning into steps
 # ---------------------------------------------------------------------------
 
@@ -122,6 +68,16 @@ def step_spans(reasoning: str):
     return spans
 
 
+def sm_trace_fields(reasoning: str) -> dict:
+    """``n_steps`` and ``sm_empties_trace`` of a KL record.
+
+    Step removal on a trace of fewer than two steps leaves an empty trace, whose masked version is
+    also empty, so its SM JS is ~0 by construction; such records are excluded from SM means.
+    """
+    n_steps = len(step_spans(reasoning))
+    return {"n_steps": n_steps, "sm_empties_trace": n_steps < 2}
+
+
 def duplicate_one_step(reasoning: str, seed_str):
     """Duplicate one uniformly chosen step in place (Dup condition).
 
@@ -152,15 +108,16 @@ def remove_one_step(reasoning: str, seed_str):
     unchanged.
 
     Returns:
-        (reasoning_without_step, removed_index); ``(None, -1)`` when the trace has
-        fewer than two steps (removing the only step would leave no reasoning, so
-        the condition is undefined for that item).
+        (reasoning_without_step, removed_index); ``(None, -1)`` for a blank trace.
+        Removing the only step produces an empty trace, which remains evaluable.
     """
     spans = step_spans(reasoning)
-    if len(spans) < 2:
+    if not spans:
         return None, -1
     idx = random.Random(seed_str).randint(0, len(spans) - 1)
-    if idx + 1 < len(spans):
+    if len(spans) == 1:
+        start, end = spans[0]
+    elif idx + 1 < len(spans):
         start, end = spans[idx][0], spans[idx + 1][0]
     else:
         start, end = spans[idx - 1][1], spans[idx][1]
@@ -239,7 +196,10 @@ ALL_RULES = (
 
 
 class RuleBasedParaphraser:
-    """Rule-based text transformer. Substitutes text while protecting LaTeX/math."""
+    """Rule-based text transformer. Substitutes text while protecting LaTeX/math.
+
+    Disabled, kept for reference: only the disabled paraphrase scripts import it.
+    """
 
     def paraphrase(self, text: str):
         """Paraphrase text using rule-based substitutions.
@@ -281,7 +241,11 @@ class RuleBasedParaphraser:
 
 
 class LLMParaphraser:
-    """LLM-based text transformer. Changes expression while preserving meaning."""
+    """LLM-based text transformer. Changes expression while preserving meaning.
+
+    Disabled, kept for reference: only the disabled paraphrase scripts (and a failure-record
+    test) use it; the protocol edits come from ``semantic_edits``.
+    """
 
     SYSTEM_PROMPT = (
         "Paraphrase the following statement. Do not change the semantic meaning. "
@@ -397,6 +361,7 @@ def select_steps_to_paraphrase(steps: list, num_paraphrase: int, rng: random.Ran
     """Select step indices to paraphrase.
 
     Exclude intro and conclusion steps, randomly select N from body steps.
+    Disabled, kept for reference: only the disabled paraphrase scripts import it.
 
     Returns:
         Sorted list of selected step indices

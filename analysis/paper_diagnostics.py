@@ -43,8 +43,12 @@ def error_kind_counts(failures):
 
 
 def valid_records(records):
-    """Per model/benchmark/question, keep the last error-free record, else the last
-    record whose necessity and robustness were measured; report the rest as failures."""
+    """Per model/benchmark/question, keep the single error-free record, else the last
+    record whose necessity and robustness were measured; report the rest as failures.
+
+    Two error-free records for one model/benchmark/question raise ValueError here
+    (separate intervention runs into separate inputs). ``assemble.read_records``
+    behaves differently: it keeps the last record of each key."""
     groups = {}
     for record in records:
         groups.setdefault(tuple(str(record.get(k)) for k in KEY), []).append(record)
@@ -84,19 +88,53 @@ def _mean(values):
     return float(np.mean(values)) if values else None
 
 
+def _evidence_verified(record):
+    """Legacy audits (before ``evidence_verified``) count as verified."""
+    audit = record.get('leakage_audit')
+    if isinstance(audit, dict) and 'evidence_verified' in audit:
+        return audit['evidence_verified'] is not False
+    return record.get('evidence_verified') is not False
+
+
 def leakage_summary(records):
+    """Leakage rate three ways per group: among audited items counting only flags whose
+    evidence quotes were verified in the trace, counting every raw flag, and the bounds
+    over all items (lower: verified flags only; upper: raw flags plus every unaudited item)."""
     out = []
     for group, rows in _groups(records):
         audited = [r for r in rows if type(r.get('leakage')) is bool]
-        flags = sum(r['leakage'] for r in audited)
+        raw = sum(r['leakage'] for r in audited)
+        verified = sum(r['leakage'] and _evidence_verified(r) for r in audited)
+        n_unaudited = len(rows) - len(audited)
         out.append(dict(group, n_model_items=len(rows), n_audited=len(audited),
-                        n_unaudited=len(rows)-len(audited), n_flagged=flags,
-                        leakage_rate=flags/len(audited) if audited else None))
+                        n_unaudited=n_unaudited, n_flagged_raw=raw, n_flagged_verified=verified,
+                        leakage_rate_verified_only=verified/len(audited) if audited else None,
+                        leakage_rate_raw=raw/len(audited) if audited else None,
+                        leakage_rate_bounds=dict(
+                            lower=verified/len(rows) if rows else None,
+                            upper=(raw+n_unaudited)/len(rows) if rows else None)))
+    return out
+
+
+def masking_probe_summary(records):
+    """Masking probes that selected no token (JS 0, agreement 1 by construction)."""
+    out = []
+    for group, rows in _groups(records):
+        probes = [p for r in rows for p in r.get('probes', [])]
+        selected = [p['n_selected'] for p in probes if p.get('n_selected') is not None]
+        zero_items = sum(any(p.get('n_selected') == 0 for p in r.get('probes', [])) for r in rows)
+        recorded = [r['n_zero_mask_probes'] for r in rows if r.get('n_zero_mask_probes') is not None]
+        out.append(dict(group, n_model_items=len(rows), n_probes=len(probes),
+                        n_probes_with_n_selected=len(selected),
+                        n_zero_mask_probes=sum(n == 0 for n in selected),
+                        n_items_with_zero_mask_probe=zero_items,
+                        share_items_with_zero_mask_probe=zero_items/len(rows) if rows else None,
+                        n_zero_mask_probes_recorded=sum(recorded) if recorded else None))
     return out
 
 
 def is_single_step(record):
-    """One predicate for both SM and last-step exclusion; also covers records written before ``last_step_defined``."""
+    """Descriptive flag only: one-step traces are not excluded from paired analyses."""
     n_steps = record.get('n_steps')
     return record.get('last_step_defined') is False or (n_steps is not None and n_steps <= 1)
 
@@ -106,8 +144,7 @@ def last_step_summary(records):
     out = []
     for group, rows in _groups(records):
         single = [r for r in rows if is_single_step(r)]
-        paired = [r for r in rows if r.get('necessity_without_last_step') is not None
-                  and not is_single_step(r)]
+        paired = [r for r in rows if r.get('necessity_without_last_step') is not None]
         before = np.asarray([r['necessity'] for r in paired], dtype=float)
         after = np.asarray([r['necessity_without_last_step'] for r in paired], dtype=float)
         if not np.isfinite(after).all():
@@ -164,6 +201,8 @@ def event_pair(intact, perturbed, gold, *, vocab_size=None, incorrect_event=None
             distractor = max(choices, key=p.__getitem__)
             events['intact_max_distractor'] = abs(p[distractor]-q[distractor])
         return 'multiple_choice_answer_events', measures.js_choice(p, q), events
+    if vocab_size is None:
+        raise ValueError('vocabulary size must cover explicit tokens (open-ended record has no vocab_size)')
     left, right = intact['positions'], perturbed['positions']
     if not left or [p['gold_token'] for p in left] != [p['gold_token'] for p in right]:
         raise ValueError('gold-prefix positions must match and be nonempty')
@@ -266,9 +305,9 @@ def semantic_summary(records, *, interval_method=None, n_boot=None, seed=None, l
                     n_delete_empties_trace=sum(f[0] for f in flags),
                     n_full_edit_draws=sum(f[1] for f in flags))
         for condition in CONDITIONS:
-            # An emptied trace is not a deletion of 10% of the reasoning; keep it out of the delete mean.
-            item[condition+'_js'] = _mean(d[condition]['js'] for d, f in zip(draws, flags)
-                                          if not (condition == 'delete' and f[0]))
+            # Keep all matched draws; edit-fraction flags describe short traces,
+            # but the manuscript does not specify a deletion-only exclusion.
+            item[condition+'_js'] = _mean(d[condition]['js'] for d in draws)
         item['paraphrase_minus_breaking_robustness'] = item['meaning_breaking_js']-item['paraphrase_js']
         items.append(item)
     rng = np.random.default_rng(seed) if interval_method else None
@@ -321,11 +360,9 @@ def structural_summary(records):
     for record in records:
         for condition in ('sm', 'dup'):
             variant = record.get('structural', {}).get(condition)
-            # Step removal is undefined for one step even if an older record stored it as defined.
-            drop_single = condition == 'sm' and is_single_step(record)
-            if drop_single or not variant or not variant.get('defined'):
+            single_step[condition] += is_single_step(record)
+            if not variant or not variant.get('defined'):
                 undefined[condition] += 1
-                single_step[condition] += is_single_step(record)
                 continue
             cot = -record['robustness']; js = variant['js']
             if not math.isfinite(js) or not 0 <= js <= math.log(2)+1e-8:
@@ -446,7 +483,8 @@ def build_report(records, *, tie_policy, incorrect_event=None, interval_method=N
                  agreement_threshold_population=None, semantic_test=None, slack_test=None):
     records, failures = valid_records(records)
     report = dict(n_successful_records=len(records), failures=failures,
-        leakage=leakage_summary(records), last_step=last_step_summary(records),
+        leakage=leakage_summary(records), masking_probes=masking_probe_summary(records),
+        last_step=last_step_summary(records),
         bounds=bound_diagnostics(records, incorrect_event=incorrect_event),
         semantic=semantic_summary(records, interval_method=interval_method, n_boot=n_boot, seed=seed,
                                   level=level,test_method=semantic_test),

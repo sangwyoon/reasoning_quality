@@ -7,14 +7,14 @@ training questions only. Code = 2 * [N high] + [R high]
 The adjusted failure probability of a regime is the mean predicted
 probability on the held-out rows when every row is assigned that regime, from
 the penalized logistic predictor of ``analysis.predictive_value`` with the
-controls of the chosen ``baseline`` (default ``B*``, the reviewer-requested
-headline baseline: ``B`` plus the gold-answer log-probabilities with their
-product and size interactions; ``B`` is the secondary option; same spline
+controls of the chosen ``baseline`` (default ``B``, the manuscript's Panel D
+controls; ``B*`` (the reviewer-requested probability extension) additionally includes the gold-answer log-probabilities
+with their product and size interactions; same spline
 terms, same grouped-CV choice of C on the training questions) plus regime
 indicators. This is
 standardization over the held-out covariate distribution. The CI is a cluster
 bootstrap over held-out questions conditional on the fitted model (it does
-not include refitting variability). With the default baseline B*, N is nearly a
+not include refitting variability). With the probability-extension baseline B*, N is a
 function of the controls (N = logp_gold_intact - logp_gold_q), so the adjusted
 regime probabilities extrapolate to covariate combinations that cannot occur.
 The estimates are model-based
@@ -34,13 +34,15 @@ from analysis.jsonutil import dumps_strict
 
 from analysis import predictive_value as pv
 from analysis.predictive_value import (
-    BASE_CAT, BASE_LINEAR, BASE_SPLINE, BASELINE_ROLES, CI_LEVEL, HEADLINE_BASELINE, STAR_SPLINE,
+    BASE_CAT, BASE_LINEAR, BASE_SPLINE, CI_LEVEL, STAR_SPLINE,
     cluster_bootstrap_means, resample_question_indices, split_questions,
 )
 
 REGIME_LABELS = {0: "low N / low R", 1: "low N / high R",
                  2: "high N / low R", 3: "high N / high R"}
 REGIME_COLS = ["regime_1", "regime_2", "regime_3"]
+DEFAULT_BASELINE = 'B'
+BASELINE_ROLES = {'B': 'manuscript_panel_d', 'B*': 'reviewer_requested_probability_extension'}
 
 
 def _config(cfg=None, *, seed=None, test_frac=None, n_boot=None):
@@ -101,7 +103,7 @@ def _baseline_spline(baseline: str) -> list:
 def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
                                test_frac: float | None = None,
                                n_boot: int | None = None, *, cfg: pv.Config | None = None,
-                               baseline: str = HEADLINE_BASELINE) -> dict:
+                               baseline: str = DEFAULT_BASELINE) -> dict:
     """Return thresholds, raw rates and adjusted probabilities with CIs."""
     cfg = _config(cfg, seed=seed, test_frac=test_frac, n_boot=n_boot)
     base_spline = _baseline_spline(baseline)
@@ -139,6 +141,12 @@ def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
             "n_heldout_questions": int(test.loc[sel, 'question_id'].nunique()),
             "regime_observed_in_training": bool((codes_train == k).any()),
         }
+    ci_note = ('95% percentile cluster bootstrap over held-out questions, conditional on '
+               'the fitted model; no refitting or edit regeneration.')
+    if baseline == 'B*':
+        ci_note += (' With B* the N split is a function of the controls '
+                    '(N = logp_gold_intact - logp_gold_q), so adjusted regime probabilities '
+                    'extrapolate to covariate combinations that cannot occur.')
     return {"thresholds_from_train": thr, "chosen_c": C, "regimes": out,
             'baseline': baseline, 'baseline_role': BASELINE_ROLES[baseline],
             'config': asdict(cfg), 'split': split, 'median_ties': 'low',
@@ -147,13 +155,14 @@ def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
             'model_spec': {'baseline': baseline, 'spline': list(base_spline), 'linear': list(BASE_LINEAR + REGIME_COLS),
                            'categorical': list(BASE_CAT)},
             'fitted_features': dict(zip(('spline', 'linear', 'categorical'), cols)),
+            'fitted_knots': pv.fitted_knots(model, cols[0]),
             'inner_folds_usable': c_details['inner_folds_usable'],  # folds scored (both classes in the training part)
             'counts': {'train_rows': len(train), 'heldout_rows': len(test),
                        'train_questions': len(split['train_question_ids']),
                        'heldout_questions': len(split['heldout_question_ids']),
                        'train_failure_prevalence': float(train['y'].mean()),
                        'heldout_failure_prevalence': float(test['y'].mean())},
-            "ci_note": "95% percentile cluster bootstrap over held-out questions, conditional on the fitted model; no refitting or edit regeneration. With B* the N split is nearly a function of the controls (N = logp_gold_intact - logp_gold_q), so adjusted regime probabilities extrapolate to covariate combinations that cannot occur"}
+            "ci_note": ci_note}
 
 
 def quintile_cutpoints(train: pd.DataFrame) -> dict:
@@ -202,7 +211,7 @@ def heldout_quintile_grid(data: pd.DataFrame, seed: int | None = None,
 
 
 def build_report(data: pd.DataFrame, cfg: pv.Config, preparation_info=None,
-                 baseline: str = HEADLINE_BASELINE) -> dict:
+                 baseline: str = DEFAULT_BASELINE) -> dict:
     cfg = _config(cfg)
     adjusted = adjusted_failure_by_regime(data, cfg=cfg, baseline=baseline)
     grid = heldout_quintile_grid(data, cfg=cfg)
@@ -239,9 +248,10 @@ def parse_args(argv=None):
     parser.add_argument('--degree', type=int, default=pv.DEFAULT_DEGREE, help='spline degree')
     parser.add_argument('--c-grid', type=float, nargs='+', default=list(pv.DEFAULT_C_GRID), help='inverse L2 strengths')
     parser.add_argument('--inner-folds', type=int, default=pv.DEFAULT_INNER_FOLDS, help='training grouped-CV folds')
-    parser.add_argument('--baseline', choices=sorted(BASELINE_ROLES), default=HEADLINE_BASELINE,
-                        help='controls: B* (reviewer-requested headline) or B (secondary)')
+    parser.add_argument('--baseline', choices=sorted(BASELINE_ROLES), default=DEFAULT_BASELINE,
+                        help='controls: B (manuscript Panel D) or B* (reviewer-requested probability extension)')
     parser.add_argument('--n-boot', type=int, default=pv.DEFAULT_N_BOOT, help='held-out question bootstrap replicates')
+    parser.add_argument('--drop-overlapping', action='store_true', help='drop rows flagged overlapping_selection before fitting (default: keep, counted in preparation)')
     return parser.parse_args(argv)
 
 
@@ -250,7 +260,7 @@ def main(argv=None):
     cfg = pv.Config(seed=args.seed, test_frac=args.test_frac, n_knots=args.n_knots,
         degree=args.degree, c_grid=tuple(args.c_grid), inner_folds=args.inner_folds,
         n_boot=args.n_boot, n_splits=0)
-    data, info = pv.prepare(pv.load_records(args.input))
+    data, info = pv.prepare(pv.load_records(args.input), drop_overlapping=args.drop_overlapping)
     write_outputs(build_report(data, cfg, info, args.baseline), Path(args.out))
     return 0
 

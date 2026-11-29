@@ -25,8 +25,9 @@ Design
   from which N is built are available to the predictor; their difference
   (which is N) is not a separate column, though an additive model over both can
   represent it.
-* ``B*`` is the reviewer-requested headline baseline; ``B`` is secondary.
-  Both are labelled in the report and in ``gains.csv`` (``baseline_role``).
+* ``B*`` is the reviewer-requested probability-extension baseline and is the
+  headline comparison here; ``B`` is secondary. Both are labelled in the report
+  and in ``gains.csv`` (``baseline_role``).
 * Gains are differences in mean held-out log loss, in bits per prediction
   (nats / ln 2): dN|R = L(base+R) - L(base+N+R), dR|N = L(base+N) -
   L(base+N+R), plus the marginal and joint gains.
@@ -88,9 +89,10 @@ PENALTY = "l2"
 SPLINE_KNOTS = "uniform"
 SPLINE_EXTRAPOLATION = "constant"
 BOOTSTRAP_SEED_OFFSET = 7919
+HEADLINE_SEED_OFFSET = 15485863  # dedicated stream for the headline CI
 REFIT_SEED_OFFSET = 1
 HEADLINE_BASELINE = "B*"
-BASELINE_ROLES = {"B*": "reviewer_requested_headline", "B": "secondary"}
+BASELINE_ROLES = {"B*": "reviewer_requested_probability_extension", "B": "secondary"}
 
 REQUIRED_COLUMNS = (
     "question_id", "model", "family", "benchmark", "log_size", "log_trace_len",
@@ -165,14 +167,42 @@ def load_records(path) -> pd.DataFrame:
     raise ValueError(f"unsupported input extension: {path.suffix}")
 
 
-def prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Validate columns, keep rows with y defined, add derived columns."""
+OVERLAP_COLUMN = "overlapping_selection"
+EMPTIES_COLUMN = "delete_empties_trace"
+
+
+def _flag_values(series: pd.Series) -> pd.Series:
+    """Boolean flags, also from CSV strings ('True'/'False'); missing is False."""
+    return series.map(lambda v: str(v).strip().lower() in ("true", "1", "1.0"))
+
+
+def prepare(df: pd.DataFrame, drop_overlapping: bool = False) -> tuple[pd.DataFrame, dict]:
+    """Validate columns, keep rows with y defined, add derived columns.
+
+    Sentence-edit robustness (``--robustness para|neg|del``) keeps R for rows whose
+    two independent edit draws overlap or whose deletion emptied the trace, and
+    flags them (``overlapping_selection`` / ``delete_empties_trace``). Those rows
+    are counted in the returned info (None when the column is absent). With
+    ``drop_overlapping`` the overlapping rows are dropped before fitting; the
+    default keeps them.
+    """
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"missing required columns: {missing}")
     n_total = len(df)
     data = df.loc[df["y"].notna()].copy()
     n_y_defined = len(data)
+    flag_counts = {}
+    for key, column in (("rows_overlapping_selection", OVERLAP_COLUMN),
+                        ("rows_delete_empties_trace", EMPTIES_COLUMN)):
+        flag_counts[key] = int(_flag_values(data[column]).sum()) if column in data else None
+    n_dropped_overlap = 0
+    if drop_overlapping:
+        if OVERLAP_COLUMN not in data:
+            raise ValueError(f"drop_overlapping needs the {OVERLAP_COLUMN!r} column")
+        keep = ~_flag_values(data[OVERLAP_COLUMN])
+        n_dropped_overlap = int((~keep).sum())
+        data = data.loc[keep].copy()
     if not set(data["y"].unique()) <= {0, 1}:
         raise ValueError("y must be binary (0/1) where defined")
     feature_cols = [c for c in REQUIRED_COLUMNS if c not in ("y",)]
@@ -196,7 +226,10 @@ def prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "rows_input": int(n_total),
         "rows_y_defined": int(n_y_defined),
         "rows_dropped_y_undefined": int(n_total - n_y_defined),
-        "rows_dropped_missing_features": int(n_y_defined - len(data)),
+        "drop_overlapping": bool(drop_overlapping),
+        "rows_dropped_overlapping": n_dropped_overlap,
+        **flag_counts,
+        "rows_dropped_missing_features": int(n_y_defined - n_dropped_overlap - len(data)),
         "rows_used": int(len(data)),
         "questions_used": int(data["question_id"].nunique()),
     }
@@ -283,6 +316,8 @@ def select_c(train: pd.DataFrame, spec, cfg: Config, details=None) -> float:
 
 def fitted_knots(pipe, spline_cols: Sequence[str]) -> dict:
     """Base knot positions (``n_knots`` per feature) of a fitted pipeline."""
+    if not spline_cols:
+        return {}
     spl = pipe.named_steps["features"].named_transformers_["spline"].named_steps["spline"]
     degree = spl.degree
     return {c: [float(k) for k in b.t[degree:len(b.t) - degree]]
@@ -299,6 +334,8 @@ def fit_predict(train: pd.DataFrame, test: pd.DataFrame, spec, cfg: Config, deta
     pipe = _make_pipeline(sp, li, ca, C, cfg).fit(train, train["y"])
     if details is not None:
         details["knots"] = fitted_knots(pipe, sp)
+        details["dropped_constant"] = sorted(
+            {c for block in spec for c in block} - {c for block in (sp, li, ca) for c in block})
     return pipe.predict_proba(test)[:, 1], C
 
 
@@ -307,7 +344,7 @@ def run_split(data: pd.DataFrame, seed: int, cfg: Config) -> dict:
     train_ids, test_ids = split_questions(data["question_id"], seed, cfg.test_frac)
     in_test = data["question_id"].isin(set(test_ids))
     train, test = data.loc[~in_test], data.loc[in_test].reset_index(drop=True)
-    losses, chosen, knots, usable = {}, {}, {}, {}
+    losses, chosen, knots, usable, dropped = {}, {}, {}, {}, {}
     for name, spec in model_specs().items():
         details = {}
         p, C = fit_predict(train, test, spec, cfg, details)
@@ -315,9 +352,11 @@ def run_split(data: pd.DataFrame, seed: int, cfg: Config) -> dict:
         chosen[name] = C
         knots[name] = details["knots"]
         usable[name] = details["inner_folds_usable"]
+        dropped[name] = details["dropped_constant"]
     return {"train_ids": train_ids, "test_ids": test_ids, "train": train,
             "test": test, "losses": losses, "chosen_c": chosen, "knots": knots,
-            "inner_folds_usable": usable}
+            "inner_folds_usable": usable,
+            "dropped_constant": dropped}
 
 
 def resample_question_indices(n_questions: int, n_boot: int,
@@ -398,7 +437,11 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
     split = run_split(data, cfg.seed, cfg)
     test, train, losses = split["test"], split["train"], split["losses"]
     rng = np.random.default_rng(cfg.seed + BOOTSTRAP_SEED_OFFSET)
+    # Headline CI has its own stream so it does not move with the number of
+    # families / (benchmark, model) cells bootstrapped before it.
+    headline_seed = cfg.seed + HEADLINE_SEED_OFFSET
     qids = test["question_id"].to_numpy()
+    headline = gains_with_ci(qids, losses, cfg.n_boot, np.random.default_rng(headline_seed))
 
     per_family = {str(fam): subset_gains(sub, losses, cfg.n_boot, rng)
                   for fam, sub in test.groupby("family")}
@@ -427,8 +470,11 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
             "refit_seeds": [cfg.seed + REFIT_SEED_OFFSET + k for k in range(cfg.n_splits)],
             "spline_knots": SPLINE_KNOTS, "spline_extrapolation": SPLINE_EXTRAPOLATION,
             "penalty": PENALTY, "max_iter": MAX_ITER,
+            "drop_overlapping": bool(info.get("drop_overlapping", False)),
             "headline_baseline": HEADLINE_BASELINE, "baseline_roles": BASELINE_ROLES,
             "fitted_knots": split["knots"],
+            "headline_bootstrap_seed": headline_seed,
+            "dropped_constant_columns": split["dropped_constant"],
         },
         "chosen_c_on_grid_edge": {n: c_on_grid_edge(c, cfg.c_grid)
                                   for n, c in split["chosen_c"].items()},
@@ -447,7 +493,7 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
         "conditional_on_fitted_predictor": {
             "description": "single split, predictors fitted once; cluster "
                            "bootstrap over held-out questions",
-            "gains": gains_with_ci(qids, losses, cfg.n_boot, rng),
+            "gains": headline,
         },
         "per_family_conditional_on_fitted_predictor": per_family,
         "per_benchmark_checkpoint_conditional_on_fitted_predictor": per_cell,
@@ -472,7 +518,13 @@ def render_markdown(report: dict) -> str:
           f"- penalty {report['settings']['penalty']}, max_iter {report['settings']['max_iter']}, "
           f"prob clip eps {report['settings']['prob_eps']:g}, spline extrapolation "
           f"{report['settings']['spline_extrapolation']}, CI level {report['settings']['ci_level']:g}",
-          "- B* is the reviewer-requested B* headline baseline; B is secondary", ""]
+          f"- sentence-edit flags among y-defined rows: overlapping_selection "
+          f"{d.get('rows_overlapping_selection')}, delete_empties_trace "
+          f"{d.get('rows_delete_empties_trace')} (None: column absent); "
+          f"drop_overlapping={d.get('drop_overlapping', False)}, dropped "
+          f"{d.get('rows_dropped_overlapping', 0)}",
+          "- B* is the reviewer-requested probability-extension baseline, reported "
+          "as the headline comparison; B is secondary", ""]
     L += ["| family | prevalence |", "|---|---|"]
     L += [f"| {k} | {v:.4f} |" for k, v in report["prevalence"]["per_family"].items()]
     L += ["", "## Chosen C and held-out log loss", "",
@@ -540,6 +592,9 @@ def parse_args(argv=None):
     p.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT)
     p.add_argument("--n-splits", type=int, default=DEFAULT_N_SPLITS)
     p.add_argument("--skip-refit", action="store_true")
+    p.add_argument("--drop-overlapping", action="store_true",
+                   help="drop rows whose overlapping_selection flag is True before fitting "
+                        "(default: keep them; they are counted in the report)")
     return p.parse_args(argv)
 
 
@@ -548,7 +603,7 @@ def main(argv=None) -> int:
     cfg = Config(seed=a.seed, test_frac=a.test_frac, n_knots=a.n_knots,
                  degree=a.degree, c_grid=tuple(a.c_grid), inner_folds=a.inner_folds,
                  n_boot=a.n_boot, n_splits=a.n_splits)
-    data, info = prepare(load_records(a.input))
+    data, info = prepare(load_records(a.input), drop_overlapping=a.drop_overlapping)
     print(f"rows used {info['rows_used']} (dropped y undefined: "
           f"{info['rows_dropped_y_undefined']})", file=sys.stderr)
     report, split = build_report(data, info, cfg, skip_refit=a.skip_refit)

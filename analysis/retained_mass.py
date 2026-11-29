@@ -83,7 +83,10 @@ def dropped_counts(df: pd.DataFrame, threshold: float,
     out = tmp.groupby(cols, dropna=False).agg(
         n_rows=("_keep", "size"), n_kept=("_keep", "sum"),
         n_unknown=("_unknown", "sum")).reset_index()
-    out["n_dropped"] = out["n_rows"] - out["n_kept"]
+    # Dropped = known retained mass below the threshold; unknown rows are never
+    # kept either, but are counted on their own. n_not_kept = dropped + unknown.
+    out["n_not_kept"] = out["n_rows"] - out["n_kept"]
+    out["n_dropped"] = out["n_not_kept"] - out["n_unknown"]
     out["threshold"] = float(threshold)
     return out
 
@@ -175,7 +178,7 @@ def render_markdown(report: dict) -> str:
                          f"{_pct(f['max_mean_residual_mass'])} |")
     t = report["threshold"]
     lines += ["", f"## Rows dropped at retained mass >= {t}", "",
-              "| " + " | ".join(cols) + " | rows | kept | dropped | unknown |",
+              "| " + " | ".join(cols) + " | rows | kept | dropped (known, below threshold) | unknown (not kept) |",
               "|" + "---|" * (len(cols) + 4)]
     for d in report["dropped_at_threshold"]:
         lines.append("| " + " | ".join(str(d[c]) for c in cols)

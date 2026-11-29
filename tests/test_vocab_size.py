@@ -18,13 +18,17 @@ UNKNOWN = "acme/unknown-7b"
 
 
 @pytest.mark.parametrize("model,size", [
-    ("google/gemma-3-4b-it", 262144),
     ("google/gemma-2-9b-it", 256000),
     ("meta-llama/Llama-3.1-8B-Instruct", 128256),
     ("mistralai/Ministral-3-3B-Instruct-2512", 131072),
 ])
 def test_known_families(model, size):
     assert measures.resolve_vocab_size(model) == size
+
+
+def test_gemma3_requires_explicit_size_and_says_why():
+    with pytest.raises(ValueError, match="--vocab_size.*config.json|config.*--vocab_size"):
+        measures.resolve_vocab_size("google/gemma-3-4b-it")
 
 
 def test_explicit_value_wins():

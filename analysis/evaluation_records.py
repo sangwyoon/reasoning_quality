@@ -107,11 +107,9 @@ def intervention_tables(records):
                     record['ground_truth'],vocab_size=record.get('vocab_size'))
                 if not math.isclose(value['js'],penalty,abs_tol=1e-9,rel_tol=1e-7):
                     raise ValueError('stored semantic JS differs from measured distributions')
-                # An emptied trace is not a 10% deletion: keep the row, drop the draw from the pooled value.
-                if not (name == 'delete' and empties):
-                    penalties.append(penalty)
+                penalties.append(penalty)
             row = dict({k:record.get(k) for k in keys},
-                robustness=-sum(penalties)/len(penalties) if penalties else float('nan'),
+                robustness=-sum(penalties)/len(penalties),  # edits is non-empty here; emptied draws are retained
                 intervention=name,n_edit_draws=len(edits),n_full_edit_draws=n_full)
             if name == 'delete':
                 row.update(n_delete_empties_trace=n_empties,delete_empties_trace=n_empties>0)

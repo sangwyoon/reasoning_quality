@@ -177,7 +177,7 @@ def test_editor_is_opus_on_an_anthropic_client(monkeypatch):
     monkeypatch.setattr(R, "MODEL", "model-under-test")
     assert R.make_editor(R.DEFAULT_EDITOR_MODEL)("prompt") == "edited"
     assert seen[0]["model"] == "claude-opus-4-7" and seen[0]["max_tokens"] == 4096
-    assert "temperature" not in seen[0]
+    assert "temperature" not in seen[0]  # user decision: editor/auditor get no temperature
 
 
 @pytest.mark.parametrize("name,argv", [

@@ -349,7 +349,7 @@ def raw_teacher_force_step(client, model, messages, prefix, top_logprobs, vocab_
         if not content or not content[0].top_logprobs:
             raise ValueError('empty logprobs')
         if vocab_size is not None:
-            return measures.topk_distribution(content[0].top_logprobs, vocab_size)
+            return measures.topk_distribution(content[0].top_logprobs, vocab_size, top_logprobs)
         dist = {entry.token: math.exp(entry.logprob) for entry in content[0].top_logprobs}
         return dist, sum(dist.values())
     turns = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
@@ -363,6 +363,6 @@ def raw_teacher_force_step(client, model, messages, prefix, top_logprobs, vocab_
         from types import SimpleNamespace
         return measures.topk_distribution([
             SimpleNamespace(token=token, logprob=lp)
-            for token, lp in logprobs.top_logprobs[0].items()], vocab_size)
+            for token, lp in logprobs.top_logprobs[0].items()], vocab_size, top_logprobs)
     dist = {token: math.exp(lp) for token, lp in logprobs.top_logprobs[0].items()}
     return dist, sum(dist.values())
