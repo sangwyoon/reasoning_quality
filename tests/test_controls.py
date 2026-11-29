@@ -157,6 +157,6 @@ def test_main_writes_run_config(tmp_path, monkeypatch):
     out = tmp_path / "res" / "out.jsonl"
     R.main(["--items", str(items_path), "--model", "m", "--provider", "vllm",
             "--out", str(out), "--workers", "1", "--vocab_size", "1000"])
-    cfg = json.loads((tmp_path / "res" / "run_config.json").read_text())
+    cfg = json.loads((tmp_path / "res" / "out.jsonl.provenance" / "run_config.json").read_text())
     assert cfg["model"] == "m" and cfg["top_logprobs"] == R.measures.MC_TOP_LOGPROBS
     assert len(out.read_text().strip().splitlines()) == 3

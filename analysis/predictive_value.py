@@ -167,6 +167,7 @@ def load_records(path) -> pd.DataFrame:
     raise ValueError(f"unsupported input extension: {path.suffix}")
 
 
+DEFINITION_COLUMNS = ("robustness_kind", "robustness_draw", "validation_draw")
 OVERLAP_COLUMN = "overlapping_selection"
 EMPTIES_COLUMN = "delete_empties_trace"
 
@@ -174,6 +175,19 @@ EMPTIES_COLUMN = "delete_empties_trace"
 def _flag_values(series: pd.Series) -> pd.Series:
     """Boolean flags, also from CSV strings ('True'/'False'); missing is False."""
     return series.map(lambda v: str(v).strip().lower() in ("true", "1", "1.0"))
+
+
+def _constant_setting(series: pd.Series):
+    """The single value of a constant definition column; None if absent or empty."""
+    values = series.dropna().unique().tolist()
+    values = [int(v) if isinstance(v, float) and v.is_integer() else v for v in values]
+    if not values:
+        return None
+    return values[0] if len(values) == 1 else {"mixed": sorted(map(str, values))}
+
+
+def _n_questions(frame: pd.DataFrame) -> int:
+    return int((frame["benchmark"].astype(str) + ":" + frame["question_id"].astype(str)).nunique())
 
 
 def prepare(df: pd.DataFrame, drop_overlapping: bool = False) -> tuple[pd.DataFrame, dict]:
@@ -197,15 +211,25 @@ def prepare(df: pd.DataFrame, drop_overlapping: bool = False) -> tuple[pd.DataFr
                         ("rows_delete_empties_trace", EMPTIES_COLUMN)):
         flag_counts[key] = int(_flag_values(data[column]).sum()) if column in data else None
     n_dropped_overlap = 0
+    feature_cols = [c for c in REQUIRED_COLUMNS if c not in ("y",)]
+    n_flag_missing = int(data[OVERLAP_COLUMN].isna().sum()) if OVERLAP_COLUMN in data else None
+    n_questions_without_drop = _n_questions(data.dropna(subset=feature_cols))
+    n_questions_with_drop = None
+    if OVERLAP_COLUMN in data:
+        n_questions_with_drop = _n_questions(
+            data.loc[~_flag_values(data[OVERLAP_COLUMN])].dropna(subset=feature_cols))
     if drop_overlapping:
         if OVERLAP_COLUMN not in data:
             raise ValueError(f"drop_overlapping needs the {OVERLAP_COLUMN!r} column")
+        if n_flag_missing:
+            raise ValueError(f"rows_overlap_flag_missing={n_flag_missing}: {OVERLAP_COLUMN!r} is missing "
+                             "for y-defined rows; fix the flag upstream rather than treating them as "
+                             "not overlapping")
         keep = ~_flag_values(data[OVERLAP_COLUMN])
         n_dropped_overlap = int((~keep).sum())
         data = data.loc[keep].copy()
     if not set(data["y"].unique()) <= {0, 1}:
         raise ValueError("y must be binary (0/1) where defined")
-    feature_cols = [c for c in REQUIRED_COLUMNS if c not in ("y",)]
     numeric = [c for c in feature_cols
                if c not in ("question_id", "model", "family", "benchmark")]
     infinite = [c for c in numeric
@@ -222,13 +246,20 @@ def prepare(df: pd.DataFrame, drop_overlapping: bool = False) -> tuple[pd.DataFr
     for col in ("logp_gold_intact", "logp_gold_q"):
         data[f"{col}_x_log_size"] = data[col] * data["log_size"]
     data = data.reset_index(drop=True)
+    definition = {c: (_constant_setting(df[c]) if c in df else None) for c in DEFINITION_COLUMNS}
     info = {
+        "robustness_definition": definition,
         "rows_input": int(n_total),
         "rows_y_defined": int(n_y_defined),
         "rows_dropped_y_undefined": int(n_total - n_y_defined),
         "drop_overlapping": bool(drop_overlapping),
         "rows_dropped_overlapping": n_dropped_overlap,
         **flag_counts,
+        "rows_overlap_flag_missing": n_flag_missing,
+        "questions_without_drop": n_questions_without_drop,
+        "questions_with_drop": n_questions_with_drop,
+        "question_universe_changed_by_drop": (None if n_questions_with_drop is None
+                                              else bool(n_questions_with_drop != n_questions_without_drop)),
         "rows_dropped_missing_features": int(n_y_defined - n_dropped_overlap - len(data)),
         "rows_used": int(len(data)),
         "questions_used": int(data["question_id"].nunique()),
@@ -471,6 +502,7 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
             "spline_knots": SPLINE_KNOTS, "spline_extrapolation": SPLINE_EXTRAPOLATION,
             "penalty": PENALTY, "max_iter": MAX_ITER,
             "drop_overlapping": bool(info.get("drop_overlapping", False)),
+            "robustness_definition": info.get("robustness_definition"),
             "headline_baseline": HEADLINE_BASELINE, "baseline_roles": BASELINE_ROLES,
             "fitted_knots": split["knots"],
             "headline_bootstrap_seed": headline_seed,
@@ -523,6 +555,11 @@ def render_markdown(report: dict) -> str:
           f"{d.get('rows_delete_empties_trace')} (None: column absent); "
           f"drop_overlapping={d.get('drop_overlapping', False)}, dropped "
           f"{d.get('rows_dropped_overlapping', 0)}",
+          f"- overlap flag missing on y-defined rows: {d.get('rows_overlap_flag_missing')}; "
+          f"question universe without / with --drop-overlapping: {d.get('questions_without_drop')} / "
+          f"{d.get('questions_with_drop')} (changed by the drop: {d.get('question_universe_changed_by_drop')}). "
+          "--drop-overlapping can change the question universe and therefore the question-level split, "
+          "so results with and without it are not on identical held-out questions",
           "- B* is the reviewer-requested probability-extension baseline, reported "
           "as the headline comparison; B is secondary", ""]
     L += ["| family | prevalence |", "|---|---|"]

@@ -167,6 +167,8 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
+    reasoning = None
     gen_choice = None
     cot_max_tokens = 8192
     try:
@@ -203,9 +205,6 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        reasoning = f"ERROR: {error}"
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -243,6 +242,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
     try:
         eb = _extra_body(enable_thinking=False)
         kwargs = {}
@@ -260,8 +260,6 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -422,7 +420,9 @@ def main():
                         help="mask probes per trace in the KL phase")
     parser.add_argument("--dataset-revision", type=str, default=None,
                         help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     global DATASET_KWARGS
     DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "Idavidrein/gpqa")
     if args.n_probes < 1:

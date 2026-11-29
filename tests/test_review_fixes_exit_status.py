@@ -56,6 +56,10 @@ def test_run_that_writes_only_error_records_exit_status(tmp_path, error_kind, ex
 
     for i in range(3):
         process(f"q{i}")
+    if not expected:  # final rejections among many usable records stay below the rate threshold
+        with open(out, "a") as f:
+            f.writelines(json.dumps({"question_id": f"ok{i}", "error": None, "error_kind": None}) + "\n"
+                         for i in range(97))
     if expected:
         with pytest.raises(SystemExit) as info:
             measures.exit_on_failures([])
@@ -71,12 +75,13 @@ def test_runner_main_exit_status_follows_written_error_records(
     module = importlib.import_module("run_mmlu_pro")
     _stub_main_environment(module, monkeypatch, tmp_path)
     monkeypatch.setattr(module, "load_data", lambda: [
-        {"question": "q", "options": list("abcd"), "answer": "A", "category": "c"}])
+        {"question": "q", "options": list("abcd"), "answer": "A", "category": "c"}] * 60)
 
     def process_cot(client_, row, idx, output_path):
+        usable = error_kind is not None and idx > 0  # one final rejection among usable records
         with open(output_path, "a") as f:
-            f.write(json.dumps({"question_id": f"mmlupro_{idx}", "error": "boom",
-                                "error_kind": error_kind}) + "\n")
+            f.write(json.dumps({"question_id": f"mmlupro_{idx}", "error": None if usable else "boom",
+                                "error_kind": None if usable else error_kind}) + "\n")
 
     monkeypatch.setattr(module, "process_cot", process_cot)
     monkeypatch.setattr(sys, "argv", ["run_mmlu_pro", "--phase", "cot", "--vocab_size", "1000",

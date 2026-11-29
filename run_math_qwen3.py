@@ -401,7 +401,9 @@ def main():
     parser.add_argument("--top_logprobs", type=int, default=200)
     parser.add_argument("--vocab_size", type=int, default=None)
     measures.add_judge_argument(parser)
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
 
     if args.model:
         global MODEL

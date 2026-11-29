@@ -46,11 +46,15 @@ for cot_dir, name, ds in cot_dirs:
     cot_ids = uids(f"{cot_dir}/*.jsonl")
     if len(cot_ids) < max_n[ds] * 0.99:
         # Too little CoT coverage to compare against: listed, not silently dropped.
-        skipped.append({"dataset": ds, "tag": tag, "n_cot": len(cot_ids), "max_n_cot": max_n[ds]})
+        skipped.append({"dataset": ds, "tag": tag, "n_cot": len(cot_ids), "max_n_cot": max_n[ds],
+                        "reason": "cot_coverage_below_99pct"})
         continue
     for phase, dpre in (("abl", "abl_sent"), ("kl", "kl_mask10")):
         d = f"{BASE}/{dpre}_{ds}_{tag}"
         if not os.path.isdir(d):
+            # A phase that never ran is not "no exclusions": list it with its reason.
+            skipped.append({"dataset": ds, "tag": tag, "phase": phase, "directory": d,
+                            "reason": "missing_output_directory"})
             continue
         present = uids(f"{d}/*.jsonl", successful_only=True)
         excluded = sorted(cot_ids - present, key=lambda q: (len(q), q))
@@ -68,9 +72,13 @@ manifest["_unreadable_lines"] = len(UNREADABLE)
 with open(out, "w") as handle:
     json.dump(manifest, handle, ensure_ascii=False, indent=1)
 print(f"{out} written: {n_combos} combos with exclusions")
-print(f"{len(skipped)} (dataset, model) combinations skipped for CoT coverage below 99% of the dataset maximum")
+print(f"{len(skipped)} (dataset, model, phase) combinations skipped: CoT coverage below 99% of the dataset "
+      "maximum, or the output directory is missing")
 for entry in skipped:
-    print(f"  skipped {entry['dataset']:8s} {entry['tag']:34s} {entry['n_cot']}/{entry['max_n_cot']} CoT questions")
+    if entry["reason"] == "missing_output_directory":
+        print(f"  skipped {entry['dataset']:8s} {entry['tag']:34s} {entry['phase']}: missing output directory")
+    else:
+        print(f"  skipped {entry['dataset']:8s} {entry['tag']:34s} {entry['n_cot']}/{entry['max_n_cot']} CoT questions")
 if UNREADABLE:
     print(f"WARNING: {len(UNREADABLE)} unreadable lines ignored (not JSON or without question_id)", file=sys.stderr)
     print(f"{len(UNREADABLE)} unreadable lines")

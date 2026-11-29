@@ -11,12 +11,15 @@ import sys
 from pathlib import Path
 
 import pandas as pd
-from analysis.jsonutil import dumps_strict
+from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 
-def load_jsonl(path):
+def load_jsonl(path, skipped=None):
+    """Records of a jsonl file; undecodable lines are skipped and their count added to ``skipped[basename]``."""
     source=Path(path)
-    rows=[json.loads(line) for line in source.read_text().splitlines() if line.strip()]
+    rows,n_skipped=read_jsonl_counted(source)
+    if skipped is not None:
+        skipped[source.name]=skipped.get(source.name,0)+n_skipped
     for row in rows:
         if row.get('run_config') and not Path(row['run_config']).is_absolute():
             row['run_config']=str((source.parent/row['run_config']).resolve())
@@ -37,7 +40,7 @@ def convert(records, validation_draw=None, open_features=None):
             if key in features:
                 raise ValueError(f'duplicate open feature row {key}')
             features[key] = row
-    from analysis.paper_diagnostics import error_kind_counts, error_kind_of, valid_records
+    from analysis.paper_diagnostics import draw_flags, error_kind_counts, error_kind_of, valid_records
     records, failed = valid_records(records)
     items, predictions, unresolved, step_failures, edit_failures = [], [], [], [], []
     for record in records:
@@ -65,11 +68,12 @@ def convert(records, validation_draw=None, open_features=None):
             raise ValueError(f'{key}: missing validation draw {validation_draw}')
         draw = edits[validation_draw]
         edit_fraction = draw.get('edit_fraction')
+        _, full_edit = draw_flags(draw)  # same derivation as the intervention table
         # Extra columns let a sensitivity analysis drop rows whose validation edit rewrote every sentence.
         row = dict(base, N=base['necessity'], R=base['robustness'],
                    log_size=math.log(base['scale_b']), y=draw['failure'],
                    edit_fraction=edit_fraction, n_sentences=draw.get('n_sentences'),
-                   full_edit=None if edit_fraction is None else bool(edit_fraction == 1.0))
+                   full_edit=full_edit)
         if 'distribution' in record['intact']:
             row.update(p_intact_max=record['intact']['max_probability'],
                 p_q_max=record['direct']['max_probability'], entropy_intact=record['intact']['entropy'])
@@ -122,13 +126,15 @@ def main(argv=None):
     p.add_argument('--input', required=True, nargs='+'); p.add_argument('--out', required=True)
     p.add_argument('--validation-draw', type=int); p.add_argument('--open-features')
     a=p.parse_args(argv)
-    records=[r for path in a.input for r in load_jsonl(path)]
+    skipped={}
+    records=[r for path in a.input for r in load_jsonl(path,skipped)]
     extra=pd.read_csv(a.open_features, dtype={'question_id':str}) if a.open_features else None
     out=Path(a.out)
     if out.exists() and any(out.iterdir()):
         p.error('use an empty output directory to avoid mixing analysis runs')
     items,predictive,report=convert(records,a.validation_draw,extra)
     interventions=intervention_tables(records)
+    report['skipped_lines']=skipped
     report['n_delete_empties_trace']=int(interventions['delete'].get('n_delete_empties_trace',pd.Series(dtype=int)).sum())
     report['n_full_edit_draws']=int(interventions['paraphrase'].get('n_full_edit_draws',pd.Series(dtype=int)).sum())
     out.mkdir(parents=True,exist_ok=True)

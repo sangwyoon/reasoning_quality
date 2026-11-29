@@ -25,8 +25,9 @@ each condition holds ``dist``, ``logp_gold``, ``info`` (choice_mass_observed,
 n_missing, tail_mass, topk_mass, topk_count, first_token) and ``error``.  A failed condition
 has ``error`` set and no numbers; necessity values that depend on it are null.  The record-level ``error``
 is null only when every condition succeeded; resume re-runs only items whose
-record has a non-null error or is missing, and refuses a changed ``--seed`` or ``--placeholder``.  ``run_config.json`` is written next to
-the output.
+record has a non-null error or is missing, and refuses a changed model, items fingerprint, ``--seed``, ``--placeholder`` or ``--top_logprobs``.
+``run_config.json`` is written per output to ``<out>.provenance/``.  The exit status is 1 when any item has
+a failed condition.
 """
 
 from __future__ import annotations
@@ -103,7 +104,7 @@ def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
     labels = tuple(item.get("labels") or DEFAULT_LABELS)
     gold = item["ground_truth"]
     record: Dict[str, Any] = {
-        "question_id": qid, "ground_truth": gold, "model": model,
+        "question_id": qid, "ground_truth": gold, "model": model, "seed": seed,
         "n_trace_tokens": controls.count_tokens(item.get("reasoning") or ""),
         "conditions": {}, "necessity": {}, "error": None,
     }
@@ -192,7 +193,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--placeholder", default="",
                    help="assistant-turn text of the matched_template condition")
     p.add_argument("--vocab_size", type=int, default=None)
+    measures.add_final_rejection_argument(p)
     args = p.parse_args(argv)
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     measures.MC_TOP_LOGPROBS = args.top_logprobs  # same global the other runners set (no false cap warning)
     vocab_size = measures.resolve_vocab_size(args.model, args.vocab_size)
 
@@ -202,21 +205,33 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     items = load_items(Path(args.items))
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    resume_config = out_path.parent / "run_config.json"
-    if out_path.exists() and out_path.stat().st_size and resume_config.exists():
-        stored = json.loads(resume_config.read_text())
-        changed = [k for k, v in (("seed", args.seed), ("placeholder", args.placeholder))
-                   if k in stored and stored[k] != v]
+    config_dir = out_path.parent / (out_path.name + ".provenance")
+    config_path = config_dir / "run_config.json"
+    items_sha256 = hashlib.sha256(json.dumps(
+        list(items), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    settings = {"model": args.model, "items_sha256": items_sha256, "seed": args.seed,
+                "placeholder": args.placeholder, "top_logprobs": args.top_logprobs}
+    has_output = out_path.exists() and out_path.stat().st_size > 0
+    if config_path.exists():
+        stored = json.loads(config_path.read_text())
+        changed = [k for k, v in settings.items() if stored.get(k) != v]
         if changed:
             p.error(f"resuming with settings that differ from the stored run: {changed}")
-    measures.write_run_config(
-        out_path, model=args.model, provider=args.provider, items=args.items,
-        n_items=len(items), seed=args.seed, top_logprobs=args.top_logprobs,
-        placeholder=args.placeholder, conditions=["trace", *BASELINES], vocab_size=vocab_size)
+    elif has_output:
+        p.error("output exists without <out>.provenance/run_config.json; use a new output")
+    else:
+        measures.write_run_config(
+            config_dir, model=args.model, provider=args.provider, items=Path(args.items).name,
+            items_sha256=items_sha256, n_items=len(items), seed=args.seed,
+            top_logprobs=args.top_logprobs, placeholder=args.placeholder,
+            conditions=["trace", *BASELINES], vocab_size=vocab_size)
     new = run(client, args.model, items, out_path, args.seed, args.top_logprobs,
               args.workers, args.placeholder, vocab_size)
     n_err = sum(1 for r in new if r["error"] is not None)
     print(f"processed {len(new)} items ({n_err} with errors) -> {out_path}")
+    if n_err:
+        print(f"{n_err} item(s) have failed conditions; rerun to retry them", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

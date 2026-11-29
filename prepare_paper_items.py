@@ -309,7 +309,8 @@ def prepare_items(benchmark: str, benchmark_rows: Sequence[Mapping[str, Any]],
 
 def _read_jsonl(path: str) -> list[dict]:
     values = []
-    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+    # Split on "\n" only: str.splitlines() also splits on U+2028/U+2029/U+0085 inside JSON strings.
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:

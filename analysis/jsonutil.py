@@ -39,3 +39,17 @@ def jsonable(value):
 
 def dumps_strict(value, indent: int = 2) -> str:
     return json.dumps(jsonable(value), indent=indent, allow_nan=False)
+
+
+def read_jsonl_counted(path) -> tuple[list, int]:
+    """(records, number of skipped lines) of a jsonl file, read through ``measures.read_jsonl``.
+
+    A truncated or otherwise undecodable line is skipped with a warning (the runners tolerate
+    the same lines when they resume), so the count is reported by every caller instead of the
+    line aborting the analysis. Only "\\n" separates records."""
+    from pathlib import Path
+
+    import measures
+    records = measures.read_jsonl(path)
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    return records, sum(1 for line in text.split("\n") if line.strip()) - len(records)

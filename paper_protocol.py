@@ -9,8 +9,9 @@ Sign conventions. The structural ``signed_effect`` is JS(CoT) - JS(variant), as 
 mean masked-trace divergence of the intact trace (``-robustness``) and JS(variant) the mean masked
 divergence of the step-removed (SM) or step-duplicated (Dup) trace from that variant unmasked.
 Masking selects each trace token independently with probability lambda (per-token Bernoulli), so a
-probe may select zero tokens; ``n_zero_mask_probes`` counts those probes (JS 0, agreement 1 by
-construction; they are not resampled).
+probe may select zero tokens; ``n_zero_mask_probes`` counts those intact-trace probes (JS 0, agreement 1
+by construction; they are not resampled) and ``n_zero_mask_structural_probes`` the same for the Dup/SM
+probes (each structural entry stores ``n_selected`` per probe).
 """
 from __future__ import annotations
 
@@ -235,7 +236,7 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
             record_step('last_step', measures.describe_exception(exc), measures.error_kind(exc))
     output['structural'] = {}
     for name, change in [('dup', paraphrase.duplicate_one_step), ('sm', paraphrase.remove_one_step)]:
-        index, penalties = None, []
+        index, penalties, selected_counts = None, [], []
         try:
             changed, index = change(trace, stable_seed(seed, qid, name, 0))
             if changed is None:
@@ -243,19 +244,23 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
                 continue
             base = evaluator.measure(item, changed, generate=False, require_positive_gold=False)
             for draw in range(n_probes):
-                edited, _, _ = paraphrase.TokenMasker(mask_ratio,
+                edited, n_masked, _ = paraphrase.TokenMasker(mask_ratio,
                     random.Random(stable_seed(seed, qid, name, draw+1))).mask(changed)
+                selected_counts.append(n_masked)
                 measured = evaluator.measure(item, edited, generate=False, require_positive_gold=False)
                 penalties.append(evaluator.divergence(base, measured))
             output['structural'][name] = {'defined': True, 'step_index': index,
                 'js': sum(penalties)/len(penalties), 'js_probes': penalties,
+                'n_selected': selected_counts,
                 'signed_effect': -output['robustness']-sum(penalties)/len(penalties)}
         except Exception as exc:
             message, kind = measures.describe_exception(exc), measures.error_kind(exc)
             record_step('structural_' + name, message, kind)
             output['structural'][name] = {'defined': False, 'status': 'error',
                 'step_index': index, 'js': None, 'signed_effect': None,
-                'js_probes': penalties, 'error': message, 'error_kind': kind}
+                'js_probes': penalties, 'n_selected': selected_counts, 'error': message, 'error_kind': kind}
+    output['n_zero_mask_structural_probes'] = sum(
+        n == 0 for entry in output['structural'].values() for n in entry.get('n_selected', []))
     if n_validation_edits and editor is None:
         raise ValueError('semantic validation requires an editor')
     generation = [m for m in (direct, intact, *(p['measurement'] for p in probes))
@@ -314,38 +319,98 @@ def _strip_json_fence(text):
     return match.group(1) if match else text
 
 
-def _escape_lone_backslashes(text):
-    """Double every backslash that is not part of a ``\\\\`` or ``\\"`` pair (LaTeX in evidence)."""
-    return re.sub(r'\\(\\|")|\\', lambda m: m.group(0) if m.group(1) else '\\\\', text)
+_CONTROL_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '/': '/'}
+_VALUE_TOKEN = re.compile(r'\\\\|\\u[0-9a-fA-F]{4}|\\[ntrbf/]|"|.', re.DOTALL)
 
 
-def _quotes_verbatim(verdict, trace):
+def _literalize(text):
+    """Double every backslash (except before ``"``) so the reply parses with each backslash kept
+    as a literal character; the per-quote matcher later re-interprets the ambiguous escapes."""
+    def fix(match):
+        nxt = match.group(1)
+        if nxt == '"':
+            return '\\"'
+        return '\\\\\\\\' if nxt == '\\' else '\\\\' + nxt
+    return re.sub(r'\\(["\\]|.|$)', fix, text, flags=re.DOTALL)
+
+
+def _quote_pattern(literal):
+    """Regex matching every decoding of a literal-parsed quote (JSON escape or literal backslash)."""
+    parts = []
+    for token in _VALUE_TOKEN.findall(literal):
+        if token == '\\\\':
+            parts.append(r'(?:\\|\\\\)')
+        elif token == '"':
+            parts.append(r'(?:"|\\")')
+        elif token.startswith('\\u') and len(token) == 6:
+            parts.append('(?:' + re.escape(chr(int(token[2:], 16))) + '|' + re.escape(token) + ')')
+        elif len(token) == 2 and token[0] == '\\':
+            parts.append('(?:' + re.escape(_CONTROL_ESCAPES[token[1]]) + '|' + re.escape(token) + ')')
+        else:
+            parts.append(re.escape(token))
+    return re.compile(''.join(parts))
+
+
+def _resolve_quote(strict_quote, literal_quote, trace):
+    """The decoding of one quote that is a trace substring: strict JSON, else any mix of JSON
+    escapes and literal backslashes; the strict reading when none matches."""
+    if isinstance(strict_quote, str) and strict_quote in trace:
+        return strict_quote
+    if isinstance(literal_quote, str):
+        match = _quote_pattern(literal_quote).search(trace)
+        if match:
+            return match.group(0)
+    return strict_quote if isinstance(strict_quote, str) or literal_quote is None else literal_quote
+
+
+def _evidence_list(verdict):
     evidence = verdict.get('evidence') if isinstance(verdict, dict) else None
-    return (isinstance(evidence, list) and all(isinstance(q, str) and q in trace for q in evidence))
+    return evidence if isinstance(evidence, list) else None
+
+
+def _parse_candidate(text, trace):
+    strict_error = None
+    try:
+        strict = json.loads(text)
+    except (json.JSONDecodeError, TypeError) as exc:
+        strict, strict_error = None, exc
+    try:
+        literal = json.loads(_literalize(text), strict=False)
+    except (json.JSONDecodeError, TypeError):
+        literal = None
+    if strict is None and strict_error is not None and literal is None:
+        raise strict_error
+    base = strict if strict_error is None else literal
+    base_evidence = _evidence_list(base)
+    if base_evidence is None:
+        return base
+    strict_evidence = _evidence_list(strict) if strict_error is None else None
+    literal_evidence = _evidence_list(literal)
+    resolved = []
+    for i, quote in enumerate(base_evidence):
+        s = strict_evidence[i] if strict_evidence and len(strict_evidence) == len(base_evidence) else quote
+        lit = literal_evidence[i] if literal_evidence and len(literal_evidence) == len(base_evidence) else None
+        resolved.append(_resolve_quote(s, lit, trace))
+    return dict(base, evidence=resolved)
 
 
 def _parse_verdict(raw, trace):
-    """Parse the auditor reply; single-backslash LaTeX is recovered when the strict parse fails
-    or yields quotes that are not in the trace (``\\f``, ``\\t``... are valid JSON escapes)."""
+    """Parse the auditor reply. Evidence quotes are decoded per quote (strict JSON, or JSON escapes
+    mixed with literal single-backslash LaTeX) and the decoding found in the trace is stored; if the
+    whole reply is not JSON, the single outermost ``{...}`` object is tried."""
     text = _strip_json_fence(raw)
-    try:
-        strict = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        strict = None
-        strict_error = True
-    else:
-        strict_error = False
-        if _quotes_verbatim(strict, trace) or not (isinstance(strict, dict) and strict.get('evidence')):
-            return strict
-    try:
-        repaired = json.loads(_escape_lone_backslashes(text))
-    except (json.JSONDecodeError, TypeError):
-        if strict_error:
-            raise
-        return strict
-    if strict_error or _quotes_verbatim(repaired, trace):
-        return repaired
-    return strict
+    candidates = [text]
+    if isinstance(text, str):
+        start, end = text.find('{'), text.rfind('}')
+        if 0 <= start < end and text[start:end + 1] != text:
+            candidates.append(text[start:end + 1])
+    error = None
+    for candidate in candidates:
+        try:
+            return _parse_candidate(candidate, trace)
+        except (json.JSONDecodeError, TypeError) as exc:
+            error = error or exc
+    raise error
 
 
 def _leakage_audit(item, audit):
@@ -362,7 +427,7 @@ def _leakage_audit(item, audit):
     if not isinstance(verdict, dict) or type(verdict.get('leakage')) is not bool:
         raise ValueError('audit lacks boolean leakage verdict')
     evidence = verdict.get('evidence')
-    if not isinstance(evidence, list) or any(not isinstance(q, str) or not q for q in evidence):
+    if not isinstance(evidence, list) or any(not isinstance(q, str) or not q.strip() for q in evidence):
         raise ValueError('audit evidence must be a list of nonempty quotations')
     if verdict.get('category') not in {'explicit_choice', 'answer_equivalent_expression', 'both', 'none'}:
         raise ValueError('invalid audit category')

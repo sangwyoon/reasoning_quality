@@ -151,6 +151,8 @@ def process_cot(client, row, idx, output_path):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
+    reasoning = None
     gen_choice = None
     cot_max_tokens = 8192
     try:
@@ -183,9 +185,6 @@ def process_cot(client, row, idx, output_path):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        reasoning = f"ERROR: {error}"
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -195,7 +194,7 @@ def process_cot(client, row, idx, output_path):
         "ground_truth": ground_truth,
         "predicted": predicted,
         "first_token": mc_info.get("first_token"),
-        "correct_token_prob": probs.get(ground_truth, 0.0) if probs else None,
+        "correct_token_prob": probs.get(ground_truth, 0.0) if probs and error is None else None,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
         "tail_mass": mc_info.get("tail_mass"),
@@ -221,6 +220,7 @@ def process_direct(client, row, idx, output_path):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
     try:
         eb = _extra_body(enable_thinking=False)
         kwargs = {}
@@ -236,8 +236,6 @@ def process_direct(client, row, idx, output_path):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -246,7 +244,7 @@ def process_direct(client, row, idx, output_path):
         "ground_truth": ground_truth,
         "predicted": predicted,
         "first_token": mc_info.get("first_token"),
-        "correct_token_prob": probs.get(ground_truth, 0.0) if probs else None,
+        "correct_token_prob": probs.get(ground_truth, 0.0) if probs and error is None else None,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
         "tail_mass": mc_info.get("tail_mass"),
@@ -386,7 +384,9 @@ def main():
     parser.add_argument("--vocab_size", type=int, default=None)
     parser.add_argument("--n_probes", type=int, default=1,
                         help="mask probes per trace in the KL phase")
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     if args.n_probes < 1:
         parser.error("--n_probes must be at least 1")
     global N_PROBES

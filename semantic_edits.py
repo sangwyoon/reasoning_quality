@@ -195,13 +195,28 @@ def select_sentences(
 # version:". "Here are the two scenarios to consider:" and "Rewriting the equation gives:" are
 # content and are kept.
 _META_WORDS = r"(?:paraphras\w*|invert\w*|invers\w*|rewrit\w*|revis\w*|version|sentence|statement|edit\w*)"
+_EDIT_NOUN = r"(?:version|sentence|statement|text|paraphrase|rewrite|edit)"
 _PREAMBLE = re.compile(
     r"(?is)^\s*(?P<lead>"
-    r"(?:sure|certainly|okay|ok)\b[^\n]*"
+    # a bare opener, optionally with "here you go" / a "here is the <edit>" clause
+    r"(?:sure|certainly|of course|okay|ok)(?:[,.!]?\s*(?:here you go|here it is"
+    rf"|here(?:'s| is| are)\b[^\n]*?\b{_META_WORDS}\b[^\n]*))?[.!]?"
     rf"|here(?:'s| is| are)\b[^\n]*?\b{_META_WORDS}\b[^\n]*"
-    r"|the (?:paraphrased|inverted|rewritten|revised)\b[^\n]*"
-    r"|(?:paraphrased?|inverted|revised|rewritten)\b[^\n]*"
+    # "The inverted version", "Revised", "Paraphrased sentence": the edit label itself, nothing more
+    rf"|(?:the )?(?:paraphrased?|inverted|revised|rewritten)(?: {_EDIT_NOUN})?"
     r"):[ \t]*\n"
+)
+# Editor meta-text that must not be edited into the trace: a same-line "Here is the paraphrased
+# sentence: text", a "Paraphrase: text" / "**Paraphrased:**" label, or a trailing note paragraph.
+_SAME_LINE_LABEL = re.compile(
+    rf"(?im)^[ \t]*(?:here(?:'s| is| are)\b[^\n:]*?\b{_META_WORDS}\b[^\n:]*:[ \t]*\S"
+    r"|[ \t*_#>]*(?:paraphrase[d]?|rephrase[d]?)(?: (?:version|sentence|statement|text))?[ \t*_]*:[ \t]*\S"
+    r"|(?:\*\*|__)(?:the )?(?:paraphrased|rephrased|rewritten|revised|inverted)\b[^\n]*?:(?:\*\*|__)[ \t]*\S?)"
+)
+_TRAILER_NOTE = re.compile(
+    r"(?is)\A[ \t*_(\[]*(?:notes?\b|explanation\b|changes? made\b|n\.b\.|"
+    r"i (?:changed|replaced|swapped|inverted|rewrote|modified|paraphrased|reworded|removed|negated)\b|"
+    r"this (?:version|edit|rewrite|paraphrase)\b)"
 )
 _PREAMBLE_MAX_CHARS = 80
 _QUOTE_PAIRS = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "`": "`"}
@@ -211,14 +226,27 @@ def _opening_words(text: str, n: int = 2) -> List[str]:
     return re.findall(r"[a-z']+", text.lower())[:n]
 
 
+def _has_meta_text(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    if _SAME_LINE_LABEL.search(text):
+        return True
+    paragraphs = re.split(r"\n[ \t]*\n", text.strip())
+    return len(paragraphs) > 1 and any(_TRAILER_NOTE.match(par) for par in paragraphs[1:])
+
+
 def clean_response(text: str, source: Optional[str] = None) -> str:
     """Strip a separate leading preamble line ("Here is the paraphrase:" + newline) and wrapper quotes.
 
     The preamble is removed only if it is one short line about the edit itself, text remains
     after it, and the source sentence does not itself begin with the same words; otherwise the
-    response is kept whole (real content is never deleted).
+    response is kept whole (real content is never deleted). A response carrying editor meta-text
+    that the source sentence does not (same-line "Paraphrase: ...", a "**Paraphrased:**" label or a
+    trailing blank-line-separated note) raises :class:`EditError`, which is retryable.
     """
     out = text.strip()
+    if _has_meta_text(out) and not _has_meta_text(source):
+        raise EditError(f"LLM editor response contains editor meta-text: {out[:80]!r}")
     match = _PREAMBLE.match(out)
     if match and len(match.group("lead")) <= _PREAMBLE_MAX_CHARS:
         rest = out[match.end():].strip()

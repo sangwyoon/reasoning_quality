@@ -341,6 +341,9 @@ def process_kldiv(client, row, idx, output_path, cot_rec):
         "kl_onehot_direct": avg(kl_onehot_direct_list),
         "kl_cot_direct": avg(kl_cot_direct_list),
         "kl_direct_cot": avg(kl_direct_cot_list),
+        # an infinite KL is written as null by dumps_record; the flag keeps it distinguishable
+        "kl_cot_direct_infinite": math.isinf(avg(kl_cot_direct_list)),
+        "kl_direct_cot_infinite": math.isinf(avg(kl_direct_cot_list)),
         "kl_onehot_cot_per_token": kl_onehot_cot_list,
         "kl_onehot_direct_per_token": kl_onehot_direct_list,
         "is_cot_correct": cot_rec.get("is_correct", False),
@@ -463,7 +466,9 @@ def main():
     parser.add_argument("--mask_ratio", type=float, default=0.1)
     parser.add_argument("--dataset-revision", type=str, default=None,
                         help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     global DATASET_KWARGS
     DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "openai/gsm8k")
     global THINKING_MODEL

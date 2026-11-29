@@ -158,6 +158,8 @@ def process_cot(client, row, idx, output_path):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
+    reasoning = None
     gen_choice = None
     cot_max_tokens = THINKING_COT_MAX_TOKENS if THINKING_MODEL else 2048
     try:
@@ -186,9 +188,6 @@ def process_cot(client, row, idx, output_path):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        reasoning = f"ERROR: {error}"
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -229,6 +228,7 @@ def process_direct(client, row, idx, output_path):
     error = None
     error_kind = None
     mc_info = {}
+    probs = predicted = None  # kept on a final-rejection error record
     try:
         check_gold(row)
         resp = client.chat.completions.create(
@@ -242,8 +242,6 @@ def process_direct(client, row, idx, output_path):
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
         error_kind = measures.error_kind(e)
-        probs = None
-        predicted = None
         correct_prob = None
 
     record = {
@@ -417,7 +415,9 @@ def main():
                         help="mask probes per trace in the KL phase")
     parser.add_argument("--dataset-revision", type=str, default=None,
                         help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     global DATASET_KWARGS
     DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "TIGER-Lab/MMLU-Pro")
     if args.n_probes < 1:

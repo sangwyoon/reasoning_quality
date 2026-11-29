@@ -28,6 +28,8 @@ KIND_ZERO_TAIL_MASS = "zero_tail_mass"
 KIND_DUPLICATE_TOKEN_TEXT = "duplicate_token_text"
 KIND_INVALID_REFERENCE = "invalid_reference_probability"
 KIND_GOLD_OUTSIDE_LABEL_SET = "gold_outside_label_set"
+KIND_TRACE_TRUNCATED = "trace_truncated"
+KIND_NO_VALID_CHOICE_LABEL = "no_valid_choice_label"
 
 
 class MeasureError(ValueError):
@@ -62,7 +64,10 @@ def error_kind(exc: Optional[BaseException]) -> Optional[str]:
 # Deterministic rejections: retrying the identical request gives the identical rejection.
 # Resume therefore counts them as completed (no re-sent requests, no duplicate error lines);
 # downstream analysis must count these records per ``error_kind`` rather than drop them.
-FINAL_ERROR_KINDS = frozenset({KIND_ZERO_TAIL_MASS, KIND_DUPLICATE_TOKEN_TEXT})
+# ``trace_truncated`` (thinking output cut off or without a closed think block) and
+# ``no_valid_choice_label`` (no valid letter in the top-k) are deterministic at temperature 0 as well.
+FINAL_ERROR_KINDS = frozenset({KIND_ZERO_TAIL_MASS, KIND_DUPLICATE_TOKEN_TEXT,
+                               KIND_TRACE_TRUNCATED, KIND_NO_VALID_CHOICE_LABEL})
 
 
 def is_final_error(record: Mapping[str, Any]) -> bool:
@@ -174,7 +179,12 @@ def _normalized_completion(dist: Mapping[str, float], mass: float, vocab_size: i
         largest = max(normalized, key=normalized.get)
         normalized[largest] += 1.0 - math.fsum(normalized.values())
         return normalized, 1.0, 0.0
-    return dist, total, (1.0 - total) / remaining if remaining else 0.0
+    # A declared mass of exactly one is the carried result of a first normalisation (the
+    # normalised entries can re-sum to 0.9999999999999999); it has no tail. A declared mass below
+    # one keeps even its smallest positive tail.
+    if not remaining or mass >= 1.0:
+        return dist, total, 0.0
+    return dist, total, (1.0 - total) / remaining
 
 
 def _completion_default(dist: Mapping[str, float], mass: float, vocab_size: int) -> float:
@@ -258,7 +268,8 @@ def choice_distribution(
             observed[label] = observed.get(label, 0.0) + prob
 
     if not observed:
-        raise ValueError("none of the valid choices appear in the returned top-k logprobs")
+        raise MeasureError("none of the valid choices appear in the returned top-k logprobs",
+                           KIND_NO_VALID_CHOICE_LABEL)
 
     default = _completion_default(explicit, topk_mass, vocab_size)
     tail_mass = max(0.0, 1.0 - topk_mass)
@@ -600,6 +611,26 @@ def git_commit_hash() -> Optional[str]:
         return None
 
 
+def _refuse_dropping_pinned_revision(directory: Path, fields: Mapping[str, Any]) -> None:
+    """ValueError when the existing run_config pins a dataset revision and this call passes none.
+
+    A process that never called ``revision_kwargs`` would otherwise overwrite the pin silently.
+    """
+    if _DATASET_REVISION is not _UNSET or "dataset_revision" in fields:
+        return
+    config = directory / "run_config.json"
+    if not config.exists():
+        return
+    try:
+        pinned = json.loads(config.read_text()).get("dataset_revision")
+    except (OSError, ValueError):
+        return
+    if pinned is not None:
+        raise ValueError(
+            f"{config} pins dataset_revision={pinned}, but this run passes none (call "
+            "measures.revision_kwargs / pass --dataset-revision); refusing to drop the pin")
+
+
 def write_run_config(path: Any, **fields: Any) -> Path:
     """Write ``run_config.json`` into the directory of ``path`` (an output file or directory).
 
@@ -614,6 +645,7 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     if _DATASET_REVISION is not _UNSET:
         expected["dataset_revision"] = _DATASET_REVISION
     check_resume_config(directory, **expected)
+    _refuse_dropping_pinned_revision(directory, fields)
     track_output(p if p.suffix == ".jsonl" else directory)
     config = dict(fields)
     config.setdefault("top_logprobs_requested", config.get("top_logprobs", MC_TOP_LOGPROBS))
@@ -623,6 +655,8 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     config["measures_version"] = MEASURES_VERSION
     if _DATASET_REVISION is not _UNSET:
         config.setdefault("dataset_revision", _DATASET_REVISION)
+    if _MAX_FINAL_REJECTION_RATE is not None:
+        config.setdefault("max_final_rejection_rate", _MAX_FINAL_REJECTION_RATE)
     config["measurement_policy"] = dict(MEASUREMENT_POLICY)
     out = directory / "run_config.json"
     out.write_text(json.dumps(config, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -747,9 +781,16 @@ def _finite(value: Any) -> Any:
     return value
 
 
+_LINE_SEPARATORS = ("\u2028", "\u2029", "\u0085")
+
+
 def dumps_record(record: Any) -> str:
     """One strict-JSON jsonl line body: NaN and +-Infinity become null, never ``Infinity``."""
-    return json.dumps(_finite(record), ensure_ascii=False, allow_nan=False)
+    text = json.dumps(_finite(record), ensure_ascii=False, allow_nan=False)
+    # str.splitlines() and some tools split on these; keep every record on exactly one "\n" line.
+    for char in _LINE_SEPARATORS:
+        text = text.replace(char, "\\u%04x" % ord(char))
+    return text
 
 
 def read_jsonl(path: Any, missing_ok: bool = False) -> list[dict]:
@@ -761,7 +802,7 @@ def read_jsonl(path: Any, missing_ok: bool = False) -> list[dict]:
     """
     if missing_ok and not Path(path).exists():
         return []
-    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
     last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
     records = []
     for number, line in enumerate(lines, 1):
@@ -893,7 +934,7 @@ def count_retryable_errors(path: Any, offset: int = 0) -> int:
         f.seek(offset)
         data = f.read()
     count = 0
-    for line in data.decode("utf-8", errors="replace").splitlines():
+    for line in data.decode("utf-8", errors="replace").split("\n"):
         if not line.strip():
             continue
         try:
@@ -934,7 +975,8 @@ def classify_cot_record(record: Optional[Mapping[str, Any]]) -> Optional[str]:
         return "cot_record_missing"
     if record.get("error") is not None:
         return "cot_error_final" if is_final_error(record) else "cot_error_retryable"
-    if not record.get("reasoning"):
+    reasoning = record.get("reasoning")
+    if not isinstance(reasoning, str) or not reasoning.strip():
         return "cot_empty_reasoning"
     return None
 
@@ -955,16 +997,82 @@ def report_cot_skips(item_ids: Iterable[str], cot_map: Mapping[str, Mapping[str,
     return counts
 
 
-def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
+DEFAULT_MAX_FINAL_REJECTION_RATE = 0.05
+_MAX_FINAL_REJECTION_RATE: Optional[float] = None
+
+
+def _check_rate(rate: Any) -> float:
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 <= rate <= 1:
+        raise ValueError("max_final_rejection_rate must be a number in [0, 1]")
+    return float(rate)
+
+
+def set_max_final_rejection_rate(rate: float) -> None:
+    """Threshold used by ``exit_on_failures``; also recorded in every later ``run_config.json``."""
+    global _MAX_FINAL_REJECTION_RATE
+    _MAX_FINAL_REJECTION_RATE = _check_rate(rate)
+
+
+def add_final_rejection_argument(parser: Any) -> None:
+    """Add ``--max_final_rejection_rate`` (exit 1 when final rejections exceed this run fraction)."""
+    parser.add_argument(
+        "--max_final_rejection_rate", type=float, default=DEFAULT_MAX_FINAL_REJECTION_RATE,
+        help="exit 1 when the final (deterministic) rejections written in this run exceed this "
+             f"fraction of the items processed in a phase (default: {DEFAULT_MAX_FINAL_REJECTION_RATE})")
+
+
+def run_record_stats(path: Any, offset: int = 0) -> tuple[int, dict[str, int]]:
+    """``(records written, final rejections per error_kind)`` in the jsonl ``path`` from ``offset``."""
+    p = Path(path)
+    if not p.exists():
+        return 0, {}
+    with open(p, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    total, kinds = 0, {}
+    for line in data.decode("utf-8", errors="replace").split("\n"):
+        if not line.strip():
+            continue
+        total += 1
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and is_final_error(record):
+            kinds[record["error_kind"]] = kinds.get(record["error_kind"], 0) + 1
+    return total, kinds
+
+
+def exit_on_failures(failures: Sequence[tuple[str, str]],
+                     max_final_rejection_rate: Optional[float] = None) -> None:
     """Exit with status 1 after listing the failed items; do nothing when there are none.
 
     Failures are uncaught worker exceptions plus retryable error records (any error that is not a
-    deterministic rejection) written to the tracked outputs during this run. Tracking is reset.
+    deterministic rejection) written to the tracked outputs during this run. Final rejections are
+    printed per phase (output file) and error_kind with the number of items processed; a phase
+    whose final rejections exceed ``max_final_rejection_rate`` (default: the value set by
+    ``set_max_final_rejection_rate``, else 0.05) of its processed items also exits 1, so a run
+    with zero usable records cannot pass. Tracking is reset.
     """
+    rate = _check_rate(max_final_rejection_rate if max_final_rejection_rate is not None
+                       else _MAX_FINAL_REJECTION_RATE if _MAX_FINAL_REJECTION_RATE is not None
+                       else DEFAULT_MAX_FINAL_REJECTION_RATE)
     retryable = count_run_retryable_errors()
+    phases = {f: run_record_stats(f, offset) for f, offset in _TRACKED_OUTPUTS.items()}
     _TRACKED_OUTPUTS.clear()
     skipped = {k: n for k, n in _COT_SKIPS.items() if k not in _EXPECTED_COT_SKIPS}
     _COT_SKIPS.clear()
+    rejected = False
+    for path, (processed, kinds) in phases.items():
+        final = sum(kinds.values())
+        if not final:
+            continue
+        print(f"{path}: {final} final rejection(s) of {processed} item(s) processed in this run: "
+              + ", ".join(f"{k}: {n}" for k, n in sorted(kinds.items())), file=sys.stderr)
+        if final > rate * processed:
+            rejected = True
+            print(f"{path}: final rejections exceed {rate:.0%} of the items processed; the phase "
+                  "has too few usable records", file=sys.stderr)
     if skipped:
         print("KL items skipped because the CoT record is unusable (rerun the CoT phase): "
               + ", ".join(f"{k}: {n}" for k, n in skipped.items()), file=sys.stderr)
@@ -980,7 +1088,7 @@ def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
         print(f"{len(failures)} item(s) failed with an uncaught worker exception:", file=sys.stderr)
         for item_id, description in failures[:20]:
             print(f"  {item_id}: {description}", file=sys.stderr)
-    if failures or retryable or skipped:
+    if failures or retryable or skipped or rejected:
         raise SystemExit(1)
 
 

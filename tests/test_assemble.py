@@ -13,7 +13,7 @@ except ModuleNotFoundError as exc:  # only a missing package skips; a broken ins
 import pandas as pd
 
 from runner_stubs import client, response
-from analysis import assemble, flagging, predictive_value, retained_mass, scale_fits, table4
+from analysis import assemble, flagging, predictive_value, regimes, retained_mass, scale_fits, table4
 
 MODELS = {"org/fam-1b": 1.0, "org/fam-3b": 3.0, "org/fam-9b": 9.0}
 N_QUESTIONS = 40
@@ -201,6 +201,13 @@ def test_scale_tables_come_from_direct_and_mask10_runs(results, tmp_path):
     gold_q = -assemble.measures.kl_onehot_choice(d["top_probs"], d["ground_truth"])
     assert row["necessity"] == pytest.approx(-mask["kl_oh_cot"] - gold_q)
     assert row["robustness"] == pytest.approx(-mask["js_cot_cotm"])
+    # Every row, not only the first mask record (whose JS can be exactly 0): R = -JS.
+    masks = {r["question_id"]: r for r in map(json.loads, (
+        base / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl").read_text().splitlines())}
+    rows = table[table["scale_b"] == 1.0]
+    assert len(rows) == N_QUESTIONS and any(m["js_cot_cotm"] > 0 for m in masks.values())
+    for _, r in rows.iterrows():
+        assert r["robustness"] == pytest.approx(-masks[r["question_id"]]["js_cot_cotm"])
     pd.testing.assert_frame_equal(table, pd.read_csv(out / "scale_fits.csv"))
 
 
@@ -451,3 +458,95 @@ def test_direct_run_with_another_ground_truth_is_rejected(results, tmp_path, tab
              if tables == ["predictive_value"] else ["--subtask-field", "mmlu=subject"])
     with pytest.raises(SystemExit, match="different ground truth"):
         assemble.main(_args(copy, tmp_path / "o", "--tables", *tables, *extra))
+
+
+def _para_tables(results, tmp_path, *extra):
+    out = tmp_path / "tables"
+    args = _args(results, out, "--validation-draw", "1", "--robustness", "para",
+                 "--robustness-draw", "0", "--agree-rate", str(results / "agree.csv"),
+                 "--tables", "predictive_value", *extra)
+    assert assemble.main(args) == 0
+    return out
+
+
+def test_robustness_definition_is_recorded_in_assembly_json_and_records(results, tmp_path):
+    out = _para_tables(results, tmp_path)
+    arguments = json.loads((out / "assembly.json").read_text())["arguments"]
+    assert arguments["robustness_kind"] == "para"
+    assert arguments["robustness_draw"] == 0 and arguments["validation_draw"] == 1
+    assert arguments["agree_rate_source"] == "agree.csv"
+    assert arguments["benchmarks"] == ["mmlu"]
+    records = pd.read_csv(out / "predictive_value.csv")
+    assert set(records["robustness_kind"]) == {"para"}
+    assert set(records["robustness_draw"]) == {0} and set(records["validation_draw"]) == {1}
+
+
+def test_mask10_definition_and_default_agree_rate_source(results, tmp_path):
+    out = tmp_path / "tables"
+    args = _args(results, out, "--validation-draw", "1", "--robustness", "mask10",
+                 "--tables", "predictive_value")
+    assert assemble.main(args) == 0
+    arguments = json.loads((out / "assembly.json").read_text())["arguments"]
+    assert arguments["robustness_kind"] == "mask10" and arguments["robustness_draw"] is None
+    assert arguments["agree_rate_source"] == "mask10_run_record"
+    records = pd.read_csv(out / "predictive_value.csv")
+    assert set(records["robustness_kind"]) == {"mask10"} and records["robustness_draw"].isna().all()
+
+
+def test_consumer_clis_echo_the_robustness_definition(results, tmp_path):
+    out = _para_tables(results, tmp_path)
+    csv = str(out / "predictive_value.csv")
+    expected = {"robustness_kind": "para", "robustness_draw": 0, "validation_draw": 1}
+    predictive_value.main(["--input", csv, "--out", str(tmp_path / "pv"), "--n-boot", "20",
+                           "--skip-refit", "--c-grid", "1", "--inner-folds", "3"])
+    report = json.loads((tmp_path / "pv" / "report.json").read_text())
+    assert report["data"]["robustness_definition"] == expected
+    assert report["settings"]["robustness_definition"] == expected
+    flagging.main(["--input", csv, "--out", str(tmp_path / "fl"), "--n-boot", "20"])
+    report = json.loads((tmp_path / "fl" / "flagging.json").read_text())
+    assert report["data"]["robustness_definition"] == expected
+    assert "robustness_kind=para" in (tmp_path / "fl" / "flagging.md").read_text()
+    regimes.main(["--input", csv, "--out", str(tmp_path / "rg"), "--n-boot", "20",
+                  "--c-grid", "1", "--inner-folds", "3"])
+    report = json.loads((tmp_path / "rg" / "report.json").read_text())
+    assert report["preparation"]["robustness_definition"] == expected
+
+
+# ---- error-only items of the direct and robustness runs are reported, not discarded ----
+def _error_only(path, victim, kind):
+    _rewrite(path, lambda r: ({"question_id": victim, "error": "boom", "error_kind": kind}
+                              if r["question_id"] == victim else r))
+
+
+def test_error_only_direct_record_is_counted_per_error_kind(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / "exp2_direct_mmlu_fam-1b" / "mmlu.jsonl"
+    _error_only(path, _read(path)[0]["question_id"], "zero_tail_mass")
+    out = tmp_path / "out"
+    assert assemble.main(_full(copy, out)) == 0
+    counted = _assembly(out)
+    assert counted[("direct_run", "org/fam-1b", "mmlu")]["error_kinds"] == {"zero_tail_mass": 1}
+    assert counted[("without_direct_run", "org/fam-1b", "mmlu")]["error_kinds"] == {"zero_tail_mass": 1}
+    assert counted[("without_direct_run", "org/fam-3b", "mmlu")]["n_items"] == 0
+    assert counted[("direct_run_scale", "org/fam-1b", "mmlu")]["error_kinds"] == {"zero_tail_mass": 1}
+
+
+def test_error_only_mask10_record_is_counted_as_missing_r(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    path = copy / "results" / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl"
+    _error_only(path, _read(path)[0]["question_id"], "api_error")
+    out = tmp_path / "out"
+    assert assemble.main(_full(copy, out)) == 0
+    counted = _assembly(out)
+    assert counted[("robustness_run", "org/fam-1b", "mmlu")]["error_kinds"] == {"api_error": 1}
+    assert counted[("without_r", "org/fam-1b", "mmlu")]["error_kinds"] == {"api_error": 1}
+
+
+def test_assembly_note_names_every_permanent_error_kind(results, tmp_path):
+    out = tmp_path / "out"
+    assert assemble.main(_full(results, out, "--tables", "predictive_value")) == 0
+    note = json.loads((out / "assembly.json").read_text())["note"]
+    for kind in assemble.measures.FINAL_ERROR_KINDS:
+        assert kind in note

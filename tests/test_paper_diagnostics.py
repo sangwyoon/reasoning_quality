@@ -268,7 +268,8 @@ def test_zero_mask_probes_are_counted_per_group():
 
 def test_build_report_includes_masking_probe_summary():
     report = diagnostics.build_report([record()], tie_policy='high')
-    assert report['masking_probes'][0]['n_zero_mask_probes'] == 0
+    # record() carries no n_selected (legacy): nothing was recorded, which is not zero.
+    assert report['masking_probes'][0]['n_zero_mask_probes'] is None
 
 
 def test_open_ended_pair_without_vocab_size_raises_value_error():
@@ -280,3 +281,31 @@ def test_open_ended_pair_without_vocab_size_raises_value_error():
 def test_valid_records_docstring_matches_duplicate_behaviour():
     doc = diagnostics.valid_records.__doc__
     assert 'raise' in doc and 'read_records' in doc
+
+
+def _corrupt_js(monkeypatch, value=.001):
+    """Make the recomputed JS (hence the bound sqrt(2 JS)) far too small for the observed shift."""
+    monkeypatch.setattr(measures, 'js_choice', lambda p, q: value)
+    r = record()
+    r['probes'][0]['js'] = value
+    r['robustness'] = -value
+    return r
+
+
+def test_bound_violation_is_detected_for_a_corrupted_record(monkeypatch):
+    r = _corrupt_js(monkeypatch)
+    result = diagnostics.bound_diagnostics([r])
+    assert all(p['violation'] for p in result['pairs'])
+    assert result['expected_over_probes'][0]['violation'] is True
+    summary = result['pair_summaries'][0]
+    assert summary['n_violations'] == 1 and summary['violation_rate'] == 1.0
+    assert summary['median_slack'] < 0
+
+
+def test_violation_tolerance_is_honoured(monkeypatch):
+    r = _corrupt_js(monkeypatch)
+    # delta - bound = .4 - sqrt(.002) ~ .355
+    assert diagnostics.bound_diagnostics([r], tolerance=.3)['pairs'][0]['violation'] is True
+    loose = diagnostics.bound_diagnostics([r], tolerance=.4)
+    assert loose['pairs'][0]['violation'] is False
+    assert loose['expected_over_probes'][0]['violation'] is False

@@ -58,7 +58,8 @@ def validate_item(item, model):
 def stored_settings(args):
     """Settings as written to run_config.json: path arguments as basenames, so the file records
     no absolute (home) directory; resume compares this same form."""
-    return {k: (Path(v).name if k in ('items', 'out') else v) for k, v in vars(args).items()}
+    return {k: (Path(v).name if k in ('items', 'out') else v) for k, v in vars(args).items()
+            if k != 'max_final_rejection_rate'}  # a reporting threshold, not a measurement setting
 
 
 def main(argv=None):
@@ -74,11 +75,14 @@ def main(argv=None):
     p.add_argument('--judge-model', default=measures.DEFAULT_JUDGE_MODEL)
     p.add_argument('--editor-model', default='claude-opus-4-7')
     p.add_argument('--audit-leakage', action='store_true')
+    measures.add_final_rejection_argument(p)
     a = p.parse_args(argv)
+    measures.set_max_final_rejection_rate(a.max_final_rejection_rate)
     if a.n_probes < 1 or a.n_validation_edits < 0 or a.vocab_size < 1:
         p.error('positive vocabulary size/probe count and nonnegative edit count required')
     # Validate the entire supplied manifest before any paid inference calls.
-    items = [json.loads(line) for line in Path(a.items).read_text().splitlines() if line.strip()]
+    # Split on "\n" only: str.splitlines() also splits on U+2028/U+2029/U+0085 inside JSON strings.
+    items = [json.loads(line) for line in Path(a.items).read_text(encoding="utf-8").split("\n") if line.strip()]
     if not items:
         p.error('input contains no items')
     seen = set()

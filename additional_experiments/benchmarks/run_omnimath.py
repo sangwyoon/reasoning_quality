@@ -346,7 +346,9 @@ def main():
     measures.add_judge_argument(parser)
     parser.add_argument("--dataset-revision", type=str, default=None,
                         help="Hugging Face dataset revision (commit hash) to load; recorded in run_config.json")
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
     global DATASET_KWARGS
     DATASET_KWARGS = measures.revision_kwargs(args.dataset_revision, "KbsdJames/Omni-MATH")
     TOP_LOGPROBS = args.top_logprobs

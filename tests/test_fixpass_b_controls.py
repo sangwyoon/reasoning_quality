@@ -47,10 +47,10 @@ def test_resume_refuses_changed_seed_or_placeholder(controls_main):
 
 def test_stored_config_is_not_overwritten_by_a_refused_resume(controls_main, tmp_path):
     controls_main('--seed', '1')
-    before = (tmp_path / 'run_config.json').read_text()
+    before = (tmp_path / 'o.jsonl.provenance' / 'run_config.json').read_text()
     with pytest.raises(SystemExit):
         controls_main('--seed', '2')
-    assert (tmp_path / 'run_config.json').read_text() == before
+    assert (tmp_path / 'o.jsonl.provenance' / 'run_config.json').read_text() == before
 
 
 # ---- 3. clean_response -------------------------------------------------------------------------
@@ -107,7 +107,22 @@ def test_manifest_lists_skipped_combinations_and_counts_bad_lines(tmp_path):
     assert result.returncode == 0, result.stderr
     manifest = json.loads((tmp_path / 'excluded_questions.json').read_text())
     skipped = manifest['_skipped_combinations']
-    assert skipped == [{'dataset': 'gpqa', 'tag': 'small', 'n_cot': 10, 'max_n_cot': 100}]
+    assert sorted(skipped, key=lambda e: e['tag']) == [
+        {'dataset': 'gpqa', 'tag': 'big', 'phase': 'kl', 'directory': f'{tmp_path}/kl_mask10_gpqa_big',
+         'reason': 'missing_output_directory'},
+        {'dataset': 'gpqa', 'tag': 'small', 'n_cot': 10, 'max_n_cot': 100,
+         'reason': 'cot_coverage_below_99pct'}]
     assert manifest['_unreadable_lines'] == 1
     assert manifest['abl/gpqa/big']['n_present'] == 90
     assert 'skipped' in result.stdout.lower() and 'unreadable' in result.stdout.lower()
+
+
+def test_manifest_lists_missing_output_directories_with_reason(tmp_path):
+    full = [{'question_id': f'q{i}', 'error': None} for i in range(10)]
+    _write(tmp_path / 'exp1_cot_gpqa_m' / 'g.jsonl', full)
+    result = _manifest(tmp_path)
+    assert result.returncode == 0, result.stderr
+    skipped = json.loads((tmp_path / 'excluded_questions.json').read_text())['_skipped_combinations']
+    assert {(e['phase'], e['reason']) for e in skipped} == {('abl', 'missing_output_directory'),
+                                                            ('kl', 'missing_output_directory')}
+    assert 'missing' in result.stdout.lower()

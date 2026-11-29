@@ -216,7 +216,7 @@ def item_seed(question_id):
 def make_editor(model):
     """Sentence editor on an Anthropic client, independent of the evaluated model.
 
-    Temperature is zero as specified in the paper; API rejections and cut-offs raise.
+    Editor: no temperature is sent; API rejections and cut-offs raise.
     """
     from anthropic import Anthropic
     return semantic_edits.make_anthropic_editor(Anthropic(), model, max_tokens=EDITOR_MAX_TOKENS)
@@ -521,26 +521,34 @@ def run(client, dataset, args):
     measures.write_run_config(
         out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset=dataset, phase="sentence_ablation", seed=SEED,
         mask_ratio=MASK_RATIO, n_probes=1, draw=args.draw, sentence_rate=SENT_RATIO,
-        editor_model=args.editor_model, judge_model=JUDGE_MODEL,
+        editor_model=args.editor_model, editor_temperature=None, judge_model=JUDGE_MODEL,
         top_logprobs={"mcq": measures.MC_TOP_LOGPROBS, "open_ended": TOP_LOGPROBS},
         vocab_size=VOCAB_SIZE)
     completed = load_completed_ids(out_path)
 
+    # Questions that cannot be processed are counted by reason, never skipped silently: a missing,
+    # errored or empty CoT record goes through report_cot_skips (a final CoT rejection is expected);
+    # a CoT id absent from the dataset is a failure.
+    measures.report_cot_skips([q for q in row_map if q not in completed], cot_map)
+    absent = sorted(q for q in cot_map if q not in row_map and q not in completed)
+    if absent:
+        print(f"AblSent[{dataset}]: {len(absent)} CoT question(s) absent from the dataset: "
+              f"{absent[:5]}", file=sys.stderr)
     pending = [(row_map[q], cot_map[q]) for q in cot_map
-               if q not in completed and q in row_map]
+               if q not in completed and q in row_map and measures.classify_cot_record(cot_map[q]) is None]
     for row, cot in pending:
         measures.check_pairing(
             cot, row["question_id"], row["prompt"],
             row.get("ground_truth", row.get("answer_text")), require_prompt=dataset == "mmlupro")
     print(f"AblSent[{dataset}] model={MODEL} vocab={VOCAB_SIZE} draw={args.draw} "
           f"pending: {len(pending)}/{len(cot_map)}")
-    failed = []
+    failed = [(q, "CoT question absent from the dataset") for q in absent]
     if pending:
         editor = make_editor(args.editor_model)
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
             futures = {ex.submit(process_item, client, editor, row, cot, out_path, args.draw,
                                  args.editor_model): row["question_id"] for row, cot in pending}
-            failed = measures.drain_futures(futures, f"Abl_{dataset}")
+            failed += measures.drain_futures(futures, f"Abl_{dataset}")
     print_summary(dataset, out_path)
     measures.exit_on_failures(failed)
 

@@ -9,15 +9,21 @@ Procedure (per measure, applied independently):
    family), before any normalization. Non-finite (inf) inputs are rejected
    rather than silently clipped.
 2. Min-max normalize within (benchmark, family, question) over AVAILABLE scales
-   (Appendix B.1). An incomplete scale grid is flagged but not excluded. A
-   question with constant observed values has no defined min-max value and is
-   skipped; incomplete and constant counts are reported separately and are
-   mutually exclusive (a question observed at a single scale counts as incomplete).
+   (Appendix B.1). An incomplete scale grid is flagged; a question with a range
+   is still normalized and kept. A question whose observed values are all equal
+   (including one seen at a single scale) has no defined min-max value and is
+   EXCLUDED from every mean. Three mutually exclusive counts are reported per
+   (family, benchmark, measure): ``n_questions_incomplete`` = incomplete AND with a
+   range (normalized and kept); ``n_questions_constant`` = complete AND constant
+   (excluded); ``n_questions_incomplete_no_range`` = incomplete AND range-free
+   (excluded). ``n_questions_excluded_no_range`` = constant + incomplete_no_range;
+   ``n_questions_total`` = every question with an observed value, so the excluded
+   share is ``n_questions_excluded_no_range / n_questions_total``.
 3. For each (family, benchmark, scale): the mean of normalized values over
    questions with a ``level`` percent interval. The default ``normal_cluster``
-   uses mean +/- z * cluster-robust se, without clipping to [0,1]. This is an
-   explicit implementation choice: the manuscript does not specify its exact
-   interval estimator. Optional methods remain available:
+   uses mean +/- z * cluster-robust se, without clipping to [0,1]; it is a
+   documented alternative. The reported Table 4 uses the studentized cluster
+   bootstrap (``--ci-method studentized``). Behaviour is unchanged. Methods:
    * ``studentized`` with at least ``MIN_CLUSTERS`` (10) clusters: bootstrap-t.
      Clusters are resampled with replacement (``n_boot`` replicates, only used
      for these cells). Each replicate gives t* = (mean* - mean) / se*, and the interval is
@@ -77,6 +83,10 @@ DEFAULT_CI_METHOD = 'normal_cluster'
 ZERO_SE = 1e-12
 MIN_CLUSTERS = 10             # bootstrap-t needs at least this many clusters
 MIN_CLUSTERS_NORMAL = 2       # default normal-cluster interval needs at least this many clusters
+NORMAL_REFERENCE_NOTE = (
+    'The default normal_cluster reference is anti-conservative at small numbers of clusters: '
+    'true coverage of the nominal 99% interval is about 76% at G=2, 88% at G=3, 92% at G=4 and '
+    '97% at G=10 for equal normal clusters. Use --ci-method t_cluster for a t(g-1) reference.')
 MIN_CLUSTERS_T = 3            # optional t interval needs at least this many clusters
 BOOT_CHUNK = 200
 REQUIRED = ("family", "scale_b", "benchmark", "subtask", "question_id",
@@ -201,13 +211,12 @@ def intervals(values: np.ndarray, clusters: np.ndarray, level: float, n_boot: in
                 ci_status='ok', ci_method='studentized')
 
 
-def _empty_row(fam, bench, measure, cluster, n_incomplete, n_constant) -> dict:
+def _empty_row(fam, bench, measure, cluster, counts) -> dict:
     """Visible row for a (family, benchmark, measure) with no usable question."""
     nan = float("nan")
     return dict(family=fam, benchmark=bench, scale_b=nan, measure=measure,
                 cluster_unit=cluster, n_subtasks=0,
-                n_questions_incomplete=n_incomplete, n_questions_constant=n_constant,
-                mean=nan, n_questions=0, n_clusters=0, se=nan, ci_lo=nan, ci_hi=nan,
+                **counts, mean=nan, n_questions=0, n_clusters=0, se=nan, ci_lo=nan, ci_hi=nan,
                 n_boot_zero_se=0, ci_method="none", clipped=False,
                 ci_status="no_usable_questions", bold=False)
 
@@ -248,12 +257,17 @@ def build_table(df: pd.DataFrame, level: float = DEFAULT_LEVEL,
     for (fam, bench), sub in df.groupby(["family", "benchmark"], sort=True):
         for m in MEASURES:
             observed = sub.dropna(subset=[m])
-            n_incomplete = int(observed.loc[observed[m + "_incomplete"],
-                                            "question_id"].nunique())
-            # A single-scale question is both incomplete and range-free: count it as
-            # incomplete only, so the two counts are mutually exclusive.
-            n_constant = int(observed.loc[observed[m + "_constant"] & ~observed[m + "_incomplete"],
-                                          "question_id"].nunique())
+            inc, const = observed[m + "_incomplete"], observed[m + "_constant"]
+            def _n(mask):
+                return int(observed.loc[mask, "question_id"].nunique())
+            # Three mutually exclusive counts; a single-scale question is incomplete
+            # AND range-free, so it is excluded from the means (norm is NaN).
+            counts = dict(n_questions_incomplete=_n(inc & ~const),
+                          n_questions_constant=_n(const & ~inc),
+                          n_questions_incomplete_no_range=_n(inc & const))
+            counts["n_questions_excluded_no_range"] = (counts["n_questions_constant"]
+                                                       + counts["n_questions_incomplete_no_range"])
+            counts["n_questions_total"] = int(observed["question_id"].nunique())
             per_scale = []
             for scale, cell in sub.groupby("scale_b", sort=True):
                 s = cell.dropna(subset=[m + "_norm"])
@@ -268,11 +282,10 @@ def build_table(df: pd.DataFrame, level: float = DEFAULT_LEVEL,
                             if s["subtask"].notna().any() else 0)
                 per_scale.append(dict(family=fam, benchmark=bench, scale_b=float(scale),
                                       measure=m, cluster_unit=cluster, n_subtasks=n_sub,
-                                      n_questions_incomplete=n_incomplete,
-                                      n_questions_constant=n_constant, **r))
+                                      **counts, **r))
             if not per_scale:
-                rows.append(dict(_empty_row(fam, bench, m, cluster, n_incomplete,
-                                       n_constant), ci_method_requested=ci_method, n_boot_used=0))
+                rows.append(dict(_empty_row(fam, bench, m, cluster, counts),
+                                 ci_method_requested=ci_method, n_boot_used=0))
                 continue
             shown = [round(r["mean"], decimals) for r in per_scale]
             best = max(shown) if m == "necessity" else min(shown)
@@ -292,18 +305,27 @@ def render_markdown(table: pd.DataFrame, level: float,
              f"`studentized` = cluster bootstrap-t with at least {MIN_CLUSTERS} "
              f"clusters; `t_cluster` = mean +/- t(g-1) x cluster-robust se with "
              f"at least {MIN_CLUSTERS_T} clusters; `none` = "
-             f"no interval. No [0,1] clipping. Cluster unit: {unit}. The paper does not specify "
-             f"the exact interval estimator or cluster unit; these settings do not establish an exact "
-             f"reproduction of its printed intervals. `zero-se reps` = "
+             f"no interval. No [0,1] clipping. Cluster unit: {unit}. The reported Table 4 uses "
+             f"the studentized cluster bootstrap (`--ci-method studentized`); the cluster unit of the "
+             f"reported table is not recorded here and must be stated in the table note. `zero-se reps` = "
              f"studentized replicates left out because their standard error was "
-             f"zero. `incomplete` counts questions missing at a scale but still normalized over available scales; "
-             f"`constant` counts questions observed at every scale with no range (a single-scale question is counted as incomplete only), excluded from normalized means. Bold = largest "
-             f"necessity / smallest robustness mean in the family and benchmark.", ""]
+             f"zero. Question counts (mutually exclusive, per family and benchmark): "
+             f"`incomplete` = missing at some scale but with a range, so normalized over available scales and kept; "
+             f"`constant` = observed at every scale with no range, EXCLUDED from the means; "
+             f"`incomplete_no_range` (n_questions_incomplete_no_range) = missing at some scale and range-free "
+             f"(for example seen at one scale only), also EXCLUDED from the means; "
+             f"`excluded` = constant + incomplete_no_range; `total` = all questions with an observed value, "
+             f"so the excluded share is excluded / total. `n_q` is the number of questions in the mean at that scale. "
+             f"Bold = largest necessity / smallest robustness mean in the family and benchmark. "
+             f"The default normal_cluster reference is anti-conservative at small numbers of clusters "
+             f"(true coverage of the nominal 99% interval is about 76% at G=2, 88% at G=3, 92% at G=4 and "
+             f"97% at G=10 for equal normal clusters); use `--ci-method t_cluster` for a t(g-1) reference.", ""]
     for m in MEASURES:
         lines += [f"## {m}", "",
                   "| family | benchmark | scale_b | mean | n_q | incomplete | constant | "
+                  "incomplete_no_range | excluded | total | "
                   "clusters | method | interval | zero-se reps |",
-                  "|---|---|---|---|---|---|---|---|---|---|---|"]
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in table[table["measure"] == m].itertuples():
             mean = f.format(r.mean) if np.isfinite(r.mean) else "NA"
             mean = f"**{mean}**" if r.bold else mean
@@ -313,7 +335,8 @@ def render_markdown(table: pd.DataFrame, level: float,
             lines.append(
                 f"| {r.family} | {r.benchmark} | {scale} | {mean} | "
                 f"{r.n_questions} | {r.n_questions_incomplete} | "
-                f"{r.n_questions_constant} | {r.n_clusters} | {r.ci_method} | {ci} | "
+                f"{r.n_questions_constant} | {r.n_questions_incomplete_no_range} | "
+                f"{r.n_questions_excluded_no_range} | {r.n_questions_total} | {r.n_clusters} | {r.ci_method} | {ci} | "
                 f"{r.n_boot_zero_se} |")
         lines.append("")
     return "\n".join(lines)
@@ -338,7 +361,7 @@ def parse_args(argv=None):
     p.add_argument("--cluster", choices=CLUSTER_UNITS, default=DEFAULT_CLUSTER,
                    help="bootstrap resampling unit (not stated in the paper)")
     p.add_argument('--ci-method', choices=CI_METHODS, default=DEFAULT_CI_METHOD,
-                   help='explicit unbounded interval estimator; paper does not specify the original method')
+                   help='interval method; the reported Table 4 uses studentized (cluster bootstrap-t)')
     return p.parse_args(argv)
 
 
@@ -353,6 +376,12 @@ def main(argv=None) -> int:
                               min_clusters_studentized=MIN_CLUSTERS,
                               min_clusters_t_interval=MIN_CLUSTERS_T,
                               ci_method=a.ci_method, ci_clipping=False,
+                              normal_reference_note=NORMAL_REFERENCE_NOTE,
+                              question_counts_note='n_questions_incomplete = incomplete with a range (normalized, kept); '
+                                  'n_questions_constant = complete and constant (excluded); '
+                                  'n_questions_incomplete_no_range = incomplete and range-free (excluded); '
+                                  'n_questions_excluded_no_range = constant + incomplete_no_range; '
+                                  'n_questions_total = questions with an observed value.',
                               ci_method_provenance='Implementation choice; original manuscript estimator unspecified.',
                               normalization_scope='available scales per benchmark/family/question',
                               boot_chunk=BOOT_CHUNK), Path(a.out))

@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.stats import f
-from analysis.jsonutil import dumps_strict
+from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 ICC_TYPES = ('ICC2_1', 'ICC2_k', 'ICC3_1', 'ICC3_k')
 EDITS = ('meaning_preserving', 'meaning_breaking')
@@ -188,14 +188,17 @@ def main(argv=None):
                         help='validation count; manuscript reports 100; this never samples input rows')
     args = parser.parse_args(argv)
     path = Path(args.input)
+    skipped = 0
     if path.suffix == '.csv':
         frame = pd.read_csv(path, dtype={'step_id': str, 'rater_id': str})
     elif path.suffix == '.jsonl':
-        frame = pd.DataFrame([json.loads(line) for line in path.read_text().splitlines() if line.strip()])
+        records, skipped = read_jsonl_counted(path)
+        frame = pd.DataFrame(records)
     else:
         raise ValueError('input must be CSV or JSONL')
     report = build_report(frame, icc_type=args.icc_type, ci_level=args.ci_level,
         sd_unit=args.sd_unit, sd_ddof=args.sd_ddof, expected_steps=args.expected_steps)
+    report['skipped_lines'] = skipped
     report['input_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
     output = Path(args.out); output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(dumps_strict(report)+'\n')

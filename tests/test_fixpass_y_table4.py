@@ -4,13 +4,15 @@ from analysis import table4
 from test_analysis_table4 import make_records
 
 
-def test_single_scale_question_is_counted_as_incomplete_only():
+def test_single_scale_question_is_counted_once_as_incomplete_no_range():
     df = make_records(n_q=12, n_sub=4, noise=0.0)
-    # q0 is observed at one scale only: incomplete AND range-free; it must be counted once.
+    # q0 is observed at one scale only: incomplete AND range-free; it must be counted once,
+    # in the exclusive incomplete_no_range bucket (it is excluded from the means).
     df = df[~((df.question_id == 'q0') & (df.scale_b != 1.0))]
     tab = table4.build_table(df, n_boot=20, seed=0)
     nec = tab[tab.measure == 'necessity']
-    assert (nec['n_questions_incomplete'] == 1).all()
+    assert (nec['n_questions_incomplete'] == 0).all()
+    assert (nec['n_questions_incomplete_no_range'] == 1).all()
     assert (nec['n_questions_constant'] == 0).all()
 
 

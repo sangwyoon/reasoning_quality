@@ -415,7 +415,9 @@ def main():
     parser.add_argument("--phase", choices=["cot", "direct", "kl", "all"], default="all")
     parser.add_argument("--mask_ratio", type=float, default=0.1)
     measures.add_judge_argument(parser)
+    measures.add_final_rejection_argument(parser)
     args = parser.parse_args()
+    measures.set_max_final_rejection_rate(args.max_final_rejection_rate)
 
     if args.model:
         global MODEL

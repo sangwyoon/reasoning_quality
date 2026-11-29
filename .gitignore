@@ -12,3 +12,9 @@ tables/
 out/
 data/
 .DS_Store
+venv/
+.claude/
+.idea/
+.vscode/
+pytest.log
+*.egg-info/

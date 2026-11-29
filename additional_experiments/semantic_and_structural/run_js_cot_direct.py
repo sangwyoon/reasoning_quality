@@ -166,9 +166,9 @@ def _compute_item(client, row, idx, output_path, cot_rec):
         raise ValueError("empty gold answer")
     measures.check_pairing(cot_rec, question_id, COT_TEMPLATE.format(problem=problem), correct_answer)
 
-    reasoning = cot_rec.get("reasoning", "")
-    if cot_rec.get("error") is not None or not reasoning:
+    if measures.classify_cot_record(cot_rec) is not None:  # errored, empty or whitespace-only trace
         return None
+    reasoning = cot_rec["reasoning"]
 
     # CoT condition
     cot_res = teacher_force(client, [
@@ -205,7 +205,7 @@ def _compute_item(client, row, idx, output_path, cot_rec):
         "type": row.get("type", ""),
         "level": row.get("level", ""),
         "ground_truth": correct_answer,
-        "is_cot_correct": cot_rec.get("is_correct", False),
+        "is_cot_correct": cot_rec.get("is_correct"),  # None: no judge result
         "n_tokens": nt,
         "js_cot_direct": avg(js_per_token),
         "kl_onehot_cot": avg(kl_oh_cot_per_token),
@@ -220,6 +220,13 @@ def _compute_item(client, row, idx, output_path, cot_rec):
         with open(output_path, "a") as f:
             f.write(measures.dumps_record(record) + "\n")
     return record
+
+
+def split_by_correctness(records):
+    """(correct, wrong, n_unjudged): a missing / None judge result belongs to neither bucket."""
+    correct = [r for r in records if r.get("is_cot_correct") is True]
+    wrong = [r for r in records if r.get("is_cot_correct") is False]
+    return correct, wrong, len(records) - len(correct) - len(wrong)
 
 
 def main():
@@ -292,8 +299,10 @@ def main():
     records = [r for r in measures.read_jsonl(output_path) if r.get("error") is None]
     if records:
         n = len(records)
-        correct = [r for r in records if r["is_cot_correct"]]
-        wrong = [r for r in records if not r["is_cot_correct"]]
+        correct, wrong, n_unjudged = split_by_correctness(records)
+        if n_unjudged:
+            print(f"  {n_unjudged} record(s) without a CoT judge result are in 'all' but in neither "
+                  f"the correct nor the wrong bucket")
         print(f"\n{'='*60}")
         print(f"Results (model: {MODEL}, n={n})")
         print(f"{'='*60}")

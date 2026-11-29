@@ -51,7 +51,8 @@ def test_gold_outside_topk_with_full_mass_is_a_counted_error_record(tmp_path, mo
     out = tmp_path / "o.jsonl"
     rec = _gold_b(module, phase, client(lambda **kw: response("reasoning", ONLY_A)), out)
     assert rec["error_kind"] == measures.KIND_ZERO_TAIL_MASS
-    assert rec["error"] and rec["correct_token_prob"] is None and rec["top_probs"] is None
+    assert rec["error"] and rec["correct_token_prob"] is None
+    assert rec["predicted"] == "A" and rec["top_probs"]["B"] == 0  # kept for accuracy / JS
     assert json.loads(out.read_text())["error_kind"] == "zero_tail_mass"
     assert measures.is_final_error(rec)
 

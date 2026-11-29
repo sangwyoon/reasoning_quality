@@ -253,4 +253,5 @@ def test_exit_on_failures_ignores_final_errors_only_runs(tmp_path):
     measures.write_run_config(path, model="m", top_logprobs=5, vocab_size=10)
     with open(path, "a") as f:
         f.write(json.dumps({"question_id": "b", "error": "z", "error_kind": "zero_tail_mass"}) + "\n")
+        f.writelines(json.dumps({"question_id": f"ok{i}", "error": None}) + "\n" for i in range(99))
     measures.exit_on_failures([])

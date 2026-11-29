@@ -96,7 +96,10 @@ def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
         raise ValueError('quadratic fit requires at least three scales')
     failures = []
     fit = None
-    for specification in ('dataset_and_subtask', 'subtask_only'):
+    # A single dataset level has no dataset variance to estimate (spurious boundary fits).
+    specifications = (('dataset_and_subtask', 'subtask_only') if cells['benchmark'].nunique() > 1
+                      else ('subtask_only',))
+    for specification in specifications:
         try:
             if specification == 'dataset_and_subtask':
                 model = smf.mixedlm('value ~ s + s2', cells,
@@ -120,7 +123,15 @@ def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
     b = fit.fe_params
     se = float(fit.bse['s2'])
     signed = (-1 if outcome == 'necessity' else 1) * float(b['s2']) / se
-    result = {'specification': specification, 'reml': True, 'optimizer': 'lbfgs',
+    b1, b2 = float(b['s']), float(b['s2'])
+    turning = float(np.exp(-b1 / (2 * b2))) if b2 != 0 else None
+    interior = (None if turning is None
+                else bool(cells['s'].min() < -b1 / (2 * b2) < cells['s'].max()))
+    result = {'specification': specification, 'reml': True,
+        'turning_point_from_mixed_coefficients': turning,
+        'turning_point_interior_from_mixed_coefficients': interior,
+        'turning_point_note': 'exp(-beta1/(2 beta2)) in scale_b units from mixed-model coefficients; '
+                              'interior = inside the observed scale range; scale_fits reports its own OLS turning points', 'optimizer': 'lbfgs',
         'n_cells': len(cells), 'beta0': float(b['Intercept']), 'beta1': float(b['s']),
         'beta2': float(b['s2']), 'se_beta2': se,
         'p_two_sided_normal': float(2 * stats.norm.sf(abs(signed))),
@@ -183,6 +194,8 @@ def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF, *, required_scal
     from patsy import dmatrix
     _require_finite(frame, (outcome, 'logp_gold_q', 'log_trace_len'))
     data, disclosure = _complete_items(frame, outcome, required_scales)
+    if data.duplicated(['_item', 'scale_b']).any():
+        raise ValueError('duplicate (item, scale) rows: each question may appear once per scale')
     if data.empty:
         raise ValueError('no common items across all family scales')
     data['s'] = np.log(data['scale_b'])
@@ -264,11 +277,11 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
                 for outcome in outcomes:
                     try:
                         result = confidence_fit(part, outcome, spline_df,
-                                                required_scales=set(group['scale_b']))
+                                                required_scales=set(group['scale_b'].dropna()))
                     except (ValueError, KeyError) as exc:
                         result = {'error': str(exc)}
                         if outcome in part:
-                            result.update(_complete_items(part, outcome, set(group['scale_b']))[1])
+                            result.update(_complete_items(part, outcome, set(group['scale_b'].dropna()))[1])
                     adjusted.append(dict(family=family, benchmark=benchmark, outcome=outcome, **result))
     correctness = {'status':'select --correctness-covariance and --correctness-size to run the unspecified test convention'}
     if correctness_covariance is not None:

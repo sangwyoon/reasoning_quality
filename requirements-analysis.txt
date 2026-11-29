@@ -1,6 +1,6 @@
 # Floors are the oldest versions the suite was run against (see constraints.txt for the
-# known-good set). pandas>=2.2 is needed for groupby.apply(include_groups=False);
-# scikit-learn>=1.5 (the tested floor; SplineTransformer itself needs >=1.0).
+# known-good set): the lower-bound set (pandas 2.2.2, scikit-learn 1.5, ...) passed the tests;
+# nothing in analysis/ requires a newer pandas API. SplineTransformer itself needs scikit-learn>=1.0.
 numpy>=1.26
 scipy>=1.13
 pandas>=2.2.2
@@ -9,4 +9,3 @@ statsmodels>=0.14.2
 patsy>=0.5.6
 # parquet input/output of the analysis CLIs (pandas read_parquet / to_parquet)
 pyarrow>=15
-python-dotenv

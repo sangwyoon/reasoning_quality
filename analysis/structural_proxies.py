@@ -20,7 +20,7 @@ from pathlib import Path
 
 import measures
 from analysis.paper_diagnostics import event_pair, valid_records
-from analysis.jsonutil import dumps_strict
+from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 PROXIES = ('ell_KL', 'sigma_prob', 'r_acc', 'u_JS')
 
@@ -179,14 +179,15 @@ def build_report(records):
         benchmark_summaries=benchmark_rows, pooled_equal_benchmark_summaries=pooled, items=items)
 
 
-def load_records(paths):
+def load_records(paths, skipped=None):
+    """Records of the jsonl files; undecodable lines are skipped and counted in ``skipped[basename]``."""
     records = []
     for source in paths:
         source = Path(source)
-        for line in source.read_text().splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
+        rows, n_skipped = read_jsonl_counted(source)
+        if skipped is not None:
+            skipped[source.name] = skipped.get(source.name, 0) + n_skipped
+        for row in rows:
             if row.get('run_config'):
                 path = Path(row['run_config'])
                 if not path.is_absolute():
@@ -200,7 +201,9 @@ def main(argv=None):
     parser.add_argument('--input', nargs='+', required=True, help='canonical evaluation JSONL files')
     parser.add_argument('--out', required=True, help='JSON report path')
     args = parser.parse_args(argv)
-    report = build_report(load_records(args.input))
+    skipped = {}
+    report = build_report(load_records(args.input, skipped))
+    report['skipped_lines'] = skipped
     target = Path(args.out); target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(dumps_strict(report)+'\n')
     return 0

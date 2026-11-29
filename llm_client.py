@@ -264,7 +264,7 @@ def extract_think_block(text: str) -> str:
         for opening, close in (('<think>', '</think>'), ('[THINK]', '[/THINK]'))
         if close in text]
     if not candidates:
-        raise ValueError(_NO_THINK_BLOCK)
+        raise measures.MeasureError(_NO_THINK_BLOCK, measures.KIND_TRACE_TRUNCATED)
     _, opening, close = min(candidates)
     head = text.partition(close)[0]
     trace = head.split(opening, 1)[-1].strip()
@@ -284,7 +284,7 @@ def thinking_trace(choice) -> str:
     if not parsed:
         return extract_think_block(message.content or "")
     if not (message.content or "").strip() and getattr(choice,'finish_reason',None) != 'stop':
-        raise ValueError(_NO_THINK_BLOCK)
+        raise measures.MeasureError(_NO_THINK_BLOCK, measures.KIND_TRACE_TRUNCATED)
     if not parsed.strip():
         raise ValueError(_NO_THINK_BLOCK)
     return parsed.strip()

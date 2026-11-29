@@ -124,8 +124,8 @@ def test_unclosed_think_block_is_an_error_record(monkeypatch, tmp_path):
     out = tmp_path / "cot.jsonl"
     record = R.process_cot(client(lambda **kw: response("<think> never closed")),
                            {"question": "q", "answer": "#### 4"}, 0, out)
-    assert "think" in record["error"]
-    assert R.load_completed_ids(out) == set()
+    assert "think" in record["error"] and record["error_kind"] == "trace_truncated"
+    assert R.load_completed_ids(out) == {"gsm_0"}  # deterministic: not retried
 
 
 @pytest.mark.parametrize("model,provider,thinking,ok", [

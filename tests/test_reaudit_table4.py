@@ -85,7 +85,7 @@ def test_cli_logs_method_as_implementation_choice_and_available_scale_scope(tmp_
     assert 'unspecified' in config['ci_method_provenance']
     assert config['normalization_scope'].startswith('available scales')
     markdown = (out/'table4.md').read_text()
-    assert 'No [0,1] clipping' in markdown and 'exact interval estimator' in markdown
+    assert 'No [0,1] clipping' in markdown and 'reported Table 4 uses' in markdown and '--ci-method studentized' in markdown
 
 
 def test_invalid_intervals_do_not_silently_produce_another_estimator():

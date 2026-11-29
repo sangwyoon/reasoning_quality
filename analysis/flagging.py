@@ -38,6 +38,7 @@ from analysis import predictive_value as pv
 DEFAULT_BUDGETS = (0.05, 0.10, 0.20)
 DEFAULT_N_BOOT = 1000
 DEFAULT_SEED = 0
+BOOTSTRAP_SEED_OFFSET = 6700417  # bootstrap stream distinct from the split seed
 DEFAULT_C = 1.0
 LOGISTIC_MAX_ITER = 5000
 CI_LEVEL = 95.0
@@ -110,7 +111,7 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
     y = test["y"].to_numpy(dtype=int)
     risk_conf = confidence_risk(test, confidence)
     risk_log = fit_logistic_risk(train, test, confidence)
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed + BOOTSTRAP_SEED_OFFSET)
     lo_q, hi_q = (100 - CI_LEVEL) / 2, 100 - (100 - CI_LEVEL) / 2
     rows = []
     for b in budgets:
@@ -129,7 +130,8 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
             "difference_ci": ([float(v) for v in np.nanpercentile(reps, [lo_q, hi_q])]
                               if n_dropped < len(reps) else None)})
     return {"data": info,
-            "config": {"seed": seed, "test_frac": test_frac, "n_boot": n_boot,
+            "config": {"seed": seed, "bootstrap_seed_offset": BOOTSTRAP_SEED_OFFSET,
+                       "bootstrap_seed": seed + BOOTSTRAP_SEED_OFFSET, "test_frac": test_frac, "n_boot": n_boot,
                        "confidence": confidence, "ci_level": CI_LEVEL,
                        "logistic_C": DEFAULT_C, "logistic_max_iter": LOGISTIC_MAX_ITER,
                        "train_rows": int(len(train)),
@@ -149,7 +151,13 @@ def render_markdown(report: dict) -> str:
              f"Sentence-edit flags among y-defined rows: overlapping_selection "
              f"{report['data'].get('rows_overlapping_selection')}, delete_empties_trace "
              f"{report['data'].get('rows_delete_empties_trace')} (None: column absent); "
-             f"drop_overlapping={report['data'].get('drop_overlapping', False)}.", "",
+             f"drop_overlapping={report['data'].get('drop_overlapping', False)}; rows dropped by --drop-overlapping: "
+             f"{report['data'].get('rows_dropped_overlapping', 0)}; overlap flag missing: "
+             f"{report['data'].get('rows_overlap_flag_missing')}. Question universe without / with the drop: "
+             f"{report['data'].get('questions_without_drop')} / {report['data'].get('questions_with_drop')}; "
+             f"the drop can change the question universe and therefore the split.", "",
+             "R definition: " + ", ".join(f"{k}={v}" for k, v in
+                                          (report['data'].get('robustness_definition') or {}).items()) + ".", "",
              "| budget | flagged rows | precision (confidence) | precision "
              "(logistic N, R, confidence) | catch (confidence) | catch (logistic "
              "N, R, confidence) | difference | interval |",

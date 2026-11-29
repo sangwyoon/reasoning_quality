@@ -65,7 +65,7 @@ import pandas as pd
 import measures
 from analysis import predictive_value as pv
 from analysis import table4
-from analysis.jsonutil import dumps_strict
+from analysis.jsonutil import dumps_strict, read_jsonl_counted
 from llm_client import make_model_tag
 
 MC_BENCHMARKS = ("gpqa", "mmlu", "agie", "mmlupro")
@@ -83,6 +83,10 @@ ROBUSTNESS = ("mask10",) + VARIANTS
 
 
 UNKNOWN_ERROR_KIND = "unknown"
+NO_RECORD_KIND = "no_record"
+# Undecodable (e.g. truncated) jsonl lines skipped by ``read_records``, "folder/file" -> count;
+# reset by ``build_tables`` and written to ``assembly.json``.
+SKIPPED_LINES: Counter = Counter()
 
 
 def read_records(directory: Path) -> tuple[dict, dict]:
@@ -97,19 +101,19 @@ def read_records(directory: Path) -> tuple[dict, dict]:
         raise SystemExit(f"no runner output in {directory}")
     good, failed = {}, {}
     for path in files:
-        with open(path) as f:
-            for line in f:
-                record = json.loads(line)
-                if record.get("error") is None:
-                    previous = good.get(record["question_id"])
-                    if previous is not None:
-                        for key in ("ground_truth", "prompt_sha256"):
-                            if key in previous and key in record and previous[key] != record[key]:
-                                raise SystemExit(f"{path}: {record['question_id']} has error-free "
-                                                 f"records that disagree on {key}")
-                    good[record["question_id"]] = record
-                else:
-                    failed[record["question_id"]] = record.get("error_kind") or UNKNOWN_ERROR_KIND
+        rows, n_skipped = read_jsonl_counted(path)
+        SKIPPED_LINES[f"{directory.name}/{path.name}"] += n_skipped
+        for record in rows:
+            if record.get("error") is None:
+                previous = good.get(record["question_id"])
+                if previous is not None:
+                    for key in ("ground_truth", "prompt_sha256"):
+                        if key in previous and key in record and previous[key] != record[key]:
+                            raise SystemExit(f"{path}: {record['question_id']} has error-free "
+                                             f"records that disagree on {key}")
+                good[record["question_id"]] = record
+            else:
+                failed[record["question_id"]] = record.get("error_kind") or UNKNOWN_ERROR_KIND
     return good, {q: kind for q, kind in failed.items() if q not in good}
 
 
@@ -126,17 +130,23 @@ def load_models(path: str) -> dict:
     return models
 
 
-def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | None = None) -> dict:
+def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | None = None,
+                  failed: dict | None = None) -> dict:
     """question_id -> question-only columns from the direct run.
 
     A multiple-choice record whose gold label has no usable probability (a
     ``MeasureError``, e.g. ``zero_tail_mass``) is an error-only item: it is left
-    out and its ``kind`` is added to ``rejected``."""
+    out and its ``kind`` is added to ``rejected``. Error-only items of the direct run itself
+    (``{id: error_kind}``) are added to ``failed``."""
     if benchmark in OPEN_DIRECT:
         folder, key = OPEN_DIRECT[benchmark]
-        records, _ = read_records(results / folder.format(tag=tag))
+        records, direct_failed = read_records(results / folder.format(tag=tag))
+        if failed is not None:
+            failed.update(direct_failed)
         return {q: {"logp_gold_q": -r[key]} for q, r in records.items()}
-    records, _ = read_records(results / f"exp2_direct_{benchmark}_{tag}")
+    records, direct_failed = read_records(results / f"exp2_direct_{benchmark}_{tag}")
+    if failed is not None:
+        failed.update(direct_failed)
     out = {}
     for q, r in records.items():
         try:
@@ -165,14 +175,18 @@ def deletion_empties_trace(record: dict) -> bool:
     return bool(n) and record.get("n_sent_perturbed") == n
 
 
-def robustness_values(results: Path, benchmark: str, tag: str, args) -> dict:
+def robustness_values(results: Path, benchmark: str, tag: str, args, failed: dict | None = None) -> dict:
     """question_id -> (R = -JS, selected sentence indices or None, deletion emptied the
     trace). R is retained in every case; the emptied flag only applies to ``--robustness
     del`` and is carried as the ``delete_empties_trace`` column."""
     if args.robustness == "mask10":
-        records, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
+        records, run_failed = read_records(results / f"kl_mask10_{benchmark}_{tag}")
+        if failed is not None:
+            failed.update(run_failed)
         return {q: (negate(r["js_cot_cotm"]), None, False) for q, r in records.items()}
-    records, _ = read_records(ablation_dir(results, benchmark, tag, args.robustness_draw))
+    records, run_failed = read_records(ablation_dir(results, benchmark, tag, args.robustness_draw))
+    if failed is not None:
+        failed.update(run_failed)
     return {q: (negate(r[f"js_{args.robustness}"]), r["sel_indices"],
                 args.robustness == "del" and deletion_empties_trace(r))
             for q, r in records.items()}
@@ -223,9 +237,18 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args, failu
         ablation_dir(results, benchmark, tag, args.validation_draw))
     note_failures(failures, "predictive", model, benchmark, failed)
     rejected = Counter()
-    direct = question_only(results, benchmark, tag, rejected)
+    direct_failed, robust_failed = {}, {}
+    direct = question_only(results, benchmark, tag, rejected, direct_failed)
     note_counts(failures, "direct_predictive", model, benchmark, rejected)
-    robust = robustness_values(results, benchmark, tag, args)
+    note_failures(failures, "direct_run", model, benchmark, direct_failed)
+    robust = robustness_values(results, benchmark, tag, args, robust_failed)
+    note_failures(failures, "robustness_run", model, benchmark, robust_failed)
+    # Validation items lacking a direct record / an R, by the kind of the error-only record
+    # that explains it (``no_record`` when the run has no record of the item at all).
+    no_direct = Counter(direct_failed.get(q, NO_RECORD_KIND) for q in validation if q not in direct)
+    no_r = Counter(robust_failed.get(q, NO_RECORD_KIND) for q in validation if q not in robust)
+    note_counts(failures, "without_direct_run", model, benchmark, no_direct, always=failures is not None)
+    note_counts(failures, "without_r", model, benchmark, no_r, always=failures is not None)
     probes = {}
     if not args.agree_rate:
         probes, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
@@ -281,8 +304,13 @@ def scale_rows(results: Path, model: str, meta: dict, benchmark: str, failures=N
     masked, failed = read_records(results / f"kl_mask10_{benchmark}_{tag}")
     note_failures(failures, "scale", model, benchmark, failed)
     rejected = Counter()
-    direct = question_only(results, benchmark, tag, rejected)
+    direct_failed = {}
+    direct = question_only(results, benchmark, tag, rejected, direct_failed)
     note_counts(failures, "direct_scale", model, benchmark, rejected)
+    note_failures(failures, "direct_run_scale", model, benchmark, direct_failed)
+    no_direct = Counter(direct_failed.get(q, NO_RECORD_KIND) for q in masked if q not in direct)
+    note_counts(failures, "without_direct_run_scale", model, benchmark, no_direct,
+                always=failures is not None)
     rows = []
     for qid, record in masked.items():
         q = direct.get(qid, {})
@@ -415,6 +443,7 @@ def check_arguments(args) -> dict:
 
 def build_tables(args, failures=None) -> dict:
     fields = check_arguments(args)
+    SKIPPED_LINES.clear()
     results, models = Path(args.results), load_models(args.models)
     tables = {}
     if "retained_mass" in args.tables:
@@ -429,6 +458,10 @@ def build_tables(args, failures=None) -> dict:
         # robustness and record overlap/empty deletion without dropping rows.
         records = records.reindex(columns=list(pv.REQUIRED_COLUMNS) +
             ['overlapping_selection', 'delete_empties_trace'])
+        # Constant columns that record how R was defined; prepare echoes them into the reports.
+        records = records.assign(robustness_kind=args.robustness,
+                                 robustness_draw=args.robustness_draw if args.robustness != "mask10" else None,
+                                 validation_draw=args.validation_draw)
         tables.update({t: records for t in confidence})
     scale = [t for t in args.tables if t in SCALE_TABLES]
     if scale:
@@ -439,6 +472,19 @@ def build_tables(args, failures=None) -> dict:
         long = add_subtasks(frame, results, fields).reindex(columns=list(table4.REQUIRED))
         tables.update({t: long for t in scale})
     return tables
+
+
+def argument_record(args) -> dict:
+    """Parsed arguments that define R, the intact baseline and y, for ``assembly.json``
+    (file arguments as basenames, so the report holds no absolute or home directory)."""
+    confidence = any(t in CONFIDENCE_TABLES for t in args.tables)
+    return {"tables": list(args.tables), "benchmarks": list(args.benchmarks),
+            "models": Path(args.models).name, "robustness_kind": args.robustness,
+            "robustness_draw": args.robustness_draw if args.robustness != "mask10" else None,
+            "validation_draw": args.validation_draw,
+            "agree_rate_source": (Path(args.agree_rate).name if args.agree_rate else
+                                  "mask10_run_record" if confidence else None),
+            "subtask_field": list(args.subtask_field or [])}
 
 
 def parse_args(argv=None):
@@ -469,10 +515,15 @@ def main(argv=None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "assembly.json").write_text(dumps_strict(
-        {"error_only_items_by_error_kind": failure_report(failures),
+        {"arguments": argument_record(args),
+         "error_only_items_by_error_kind": failure_report(failures),
+         "skipped_lines": dict(sorted(SKIPPED_LINES.items())),
          "note": "items with only error records, by the error_kind of their last error record "
-                 "(zero_tail_mass / duplicate_token_text are permanent rejections; other kinds are "
-                 "transient failures; records without error_kind count as unknown)"}))
+                 f"({' / '.join(sorted(measures.FINAL_ERROR_KINDS))} are permanent rejections; "
+                 "other kinds are transient failures; records without error_kind count as unknown); "
+                 "without_direct_run / without_r / without_direct_run_scale count the items lacking "
+                 "that value by the error_kind of the explaining error-only record (no_record: none); "
+                 "skipped_lines counts undecodable (truncated) jsonl lines per file"}))
     for name, frame in tables.items():
         frame.to_csv(out / f"{name}.csv", index=False)
         print(f"{out / (name + '.csv')}: {len(frame)} rows", file=sys.stderr)

@@ -280,13 +280,17 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
     completed_ids = load_completed_ids(output_path)
 
     pending = []
-    no_cot = 0
+    qids = [f"gpqa_{i}" for i in range(len(dataset))]
+    # Unusable questions are counted by reason (missing / errored / empty CoT record) and make the run
+    # exit nonzero unless the CoT rejection is final; a CoT id absent from the dataset is a failure.
+    skips = measures.report_cot_skips([q for q in qids if q not in completed_ids], cot_map)
+    no_cot = sum(skips.values())
+    absent = sorted(q for q in cot_map if q not in set(qids) and q not in completed_ids)
+    if absent:
+        print(f"  {len(absent)} CoT question(s) absent from the dataset: {absent[:5]}", file=sys.stderr)
     for i, row in enumerate(dataset):
         qid = f"gpqa_{i}"
-        if qid in completed_ids:
-            continue
-        if qid not in cot_map:
-            no_cot += 1
+        if qid in completed_ids or measures.classify_cot_record(cot_map.get(qid)) is not None:
             continue
         choices, correct_label = shuffle_choices(row, random.Random(42 + i))
         measures.check_pairing(cot_map[qid], qid, build_prompt(row, COT_TEMPLATE, choices),
@@ -300,8 +304,10 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
           f"seed={seed}, workers={MAX_WORKERS})")
     print(f"  Total: {total}, Already done: {done}, Pending: {len(pending)}, No CoT: {no_cot}")
 
+    absent_failures = [(q, "CoT question absent from the dataset") for q in absent]
     if not pending:
         print("All questions already processed.")
+        measures.exit_on_failures(absent_failures)
         return
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
@@ -315,7 +321,7 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
                 mask_ratio, protect_latex,
             )] = f"gpqa_{idx}"
 
-        failed = measures.drain_futures(futures, mode_label)
+        failed = absent_failures + measures.drain_futures(futures, mode_label)
 
     print(f"\nDone! Processed: {len(pending)}")
     print(f"Results saved to: {output_path}")

@@ -17,7 +17,7 @@ import pandas as pd
 
 import measures
 from analysis.table4 import normalize
-from analysis.jsonutil import dumps_strict
+from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 KEY = ('model', 'benchmark', 'question_id')
 CONDITIONS = ('paraphrase', 'meaning_breaking', 'delete')
@@ -126,9 +126,10 @@ def masking_probe_summary(records):
         recorded = [r['n_zero_mask_probes'] for r in rows if r.get('n_zero_mask_probes') is not None]
         out.append(dict(group, n_model_items=len(rows), n_probes=len(probes),
                         n_probes_with_n_selected=len(selected),
-                        n_zero_mask_probes=sum(n == 0 for n in selected),
+                        # Legacy records carry no n_selected: nothing was recorded, not zero.
+                        n_zero_mask_probes=sum(n == 0 for n in selected) if selected else None,
                         n_items_with_zero_mask_probe=zero_items,
-                        share_items_with_zero_mask_probe=zero_items/len(rows) if rows else None,
+                        share_items_with_zero_mask_probe=zero_items/len(rows) if rows and selected else None,
                         n_zero_mask_probes_recorded=sum(recorded) if recorded else None))
     return out
 
@@ -353,14 +354,33 @@ def semantic_summary(records, *, interval_method=None, n_boot=None, seed=None, l
         summaries=out, items=items)
 
 
+def _structural_n_selected(variant):
+    """Per-probe selected-token counts of a structural variant, if the record stores them.
+
+    Accepts ``n_selected`` as a number or list, or ``probes`` as a list of dicts with ``n_selected``."""
+    found = variant.get('n_selected')
+    if found is None and isinstance(variant.get('probes'), list):
+        found = [p.get('n_selected') for p in variant['probes'] if isinstance(p, dict)]
+    if found is None:
+        return []
+    found = found if isinstance(found, (list, tuple)) else [found]
+    return [n for n in found if n is not None]
+
+
 def structural_summary(records):
     items = []
+    with_n_selected = {'sm': 0, 'dup': 0}
+    zero_mask = {'sm': 0, 'dup': 0}
     undefined = {'sm': 0, 'dup': 0}
     single_step = {'sm': 0, 'dup': 0}
     for record in records:
         for condition in ('sm', 'dup'):
             variant = record.get('structural', {}).get(condition)
             single_step[condition] += is_single_step(record)
+            if variant:
+                selected = _structural_n_selected(variant)
+                with_n_selected[condition] += len(selected)
+                zero_mask[condition] += sum(n == 0 for n in selected)
             if not variant or not variant.get('defined'):
                 undefined[condition] += 1
                 continue
@@ -371,16 +391,29 @@ def structural_summary(records):
             if 'signed_effect' in variant and not math.isclose(effect, variant['signed_effect'], abs_tol=1e-9):
                 raise ValueError('stored structural signed effect is inconsistent')
             items.append({**{k: record[k] for k in (*KEY, 'family')},
-                'condition': condition, 'cot_js': cot, 'variant_js': js, 'signed_effect': effect})
+                'condition': condition, 'cot_js': cot, 'variant_js': js, 'signed_effect': effect,
+                'single_step': bool(is_single_step(record))})
     out = []
     for condition in ('sm', 'dup'):
         for group, rows in _groups([r for r in items if r['condition'] == condition]):
+            multi = [r for r in rows if not r['single_step']]
             out.append(dict(group, condition=condition, n_paired=len(rows),
                 mean_cot_js=_mean(r['cot_js'] for r in rows), mean_variant_js=_mean(r['variant_js'] for r in rows),
-                mean_signed_effect=_mean(r['signed_effect'] for r in rows)))
+                mean_signed_effect=_mean(r['signed_effect'] for r in rows),
+                n_paired_single_step=sum(r['single_step'] for r in rows),
+                n_paired_multi_step=len(multi),
+                mean_cot_js_multi_step=_mean(r['cot_js'] for r in multi) if multi else None,
+                mean_variant_js_multi_step=_mean(r['variant_js'] for r in multi) if multi else None,
+                mean_signed_effect_multi_step=_mean(r['signed_effect'] for r in multi) if multi else None))
     return dict(definition='JS(CoT) - JS(variant); negative means variant is less robust.',
                 n_missing_or_undefined=undefined,
-                n_single_step=single_step, summaries=out, items=items)
+                n_single_step=single_step, summaries=out, items=items,
+                single_step_note='For a single-step trace SM removes the only step and leaves an empty trace, so '
+                    'signed_effect equals JS(CoT) - JS(empty trace) by construction for the completeness effect; '
+                    'the mean_*_multi_step fields exclude single-step traces (n_steps < 2 or last_step_defined '
+                    'False) and are reported next to the pooled means.',
+                n_structural_probes_with_n_selected=with_n_selected,
+                n_zero_mask_structural_probes=zero_mask)
 
 
 def joint_summary(records, *, tie_policy):
@@ -518,11 +551,16 @@ def main(argv=None):
     parser.add_argument('--agreement-probe', type=int)
     parser.add_argument('--agreement-threshold-population',choices=('all_mc','agreement_subset'))
     args = parser.parse_args(argv)
-    records = [json.loads(line) for path in args.input for line in Path(path).read_text().splitlines() if line.strip()]
+    records, skipped = [], {}
+    for path in args.input:
+        rows, n_skipped = read_jsonl_counted(path)
+        records += rows
+        skipped[Path(path).name] = skipped.get(Path(path).name, 0) + n_skipped
     report = build_report(records, tie_policy=args.median_ties, incorrect_event=args.incorrect_event,
         interval_method=args.semantic_interval, n_boot=args.n_boot, seed=args.seed, level=args.level,
         agreement_probe=args.agreement_probe, agreement_threshold_population=args.agreement_threshold_population,
         semantic_test=args.semantic_test,slack_test=args.slack_test)
+    report['skipped_lines'] = skipped
     output = Path(args.out); output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(dumps_strict(report)+'\n')
 
