@@ -48,9 +48,12 @@ def test_zero_gold_in_necessity_conditions_remains_rejected(direct):
 
 
 def test_open_zero_gold_keeps_completed_distribution_and_js(monkeypatch):
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *args: [1])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *args: ['gold'])
-    evaluator = pp.Evaluator(client(lambda **kwargs: response('x', [('x', 1.)])), 'toy', 1000)
+    from runner_stubs import serve_token_ids, token_id_response
+    serve_token_ids(monkeypatch, gold_ids=(1,))
+    # The whole mass is on another id, so the gold id has exact zero completed probability.
+    evaluator = pp.Evaluator(client(lambda **kwargs: response('x', [('x', 1.)]),
+                                    teacher_forcing=lambda **kw: token_id_response(((2, 1.),))),
+                             'toy', 1000)
     row = item(labels=None, ground_truth='gold')
     measured = evaluator.measure(row, trace='perturbed', generate=False, require_positive_gold=False)
     assert measured['gold_nll'] is None and measured['gold_geometric_mean'] == 0

@@ -7,7 +7,7 @@ import pytest
 
 import measures
 import semantic_edits
-from runner_stubs import client, response
+from runner_stubs import client, response, serve_token_ids
 
 TRACE = "First fact holds. Second fact holds.\nThird fact holds. Fourth fact holds.\n\n" \
         "Fifth fact holds."
@@ -113,18 +113,10 @@ def test_edit_failure_is_error_record_and_rerun(tmp_path):
 
 def test_open_ended_record_stores_answer_and_correctness(tmp_path, monkeypatch):
     import run_sentence_ablation_all as R
-    monkeypatch.setattr(R, "PROVIDER", "openai")
+    monkeypatch.setattr(R, "PROVIDER", "vllm")
     monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
     monkeypatch.setattr(R, "JUDGE", None)
-
-    class Tok:
-        def encode(self, text):
-            return [0]
-
-        def decode(self, ids):
-            return "42"
-
-    monkeypatch.setattr(R, "get_tokenizer", lambda model: Tok())
+    serve_token_ids(monkeypatch, gold_ids=(42,))
     row = {"question_id": "gsm_0", "mode": "open", "prompt": "p", "followup": "f",
            "answer_text": "42", "gen_max_tokens": 100}
     _, rec, calls, _ = _run(tmp_path, row=row, cot={"reasoning": TRACE, "ground_truth": "42"},
@@ -138,17 +130,9 @@ def test_open_ended_record_stores_answer_and_correctness(tmp_path, monkeypatch):
 
 def test_empty_generated_answer_is_incorrect_and_keeps_measures(tmp_path, monkeypatch):
     import run_sentence_ablation_all as R
-    monkeypatch.setattr(R, "PROVIDER", "openai")
+    monkeypatch.setattr(R, "PROVIDER", "vllm")
     monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
-
-    class Tok:
-        def encode(self, text):
-            return [0]
-
-        def decode(self, ids):
-            return "42"
-
-    monkeypatch.setattr(R, "get_tokenizer", lambda model: Tok())
+    serve_token_ids(monkeypatch, gold_ids=(42,))
     row = {"question_id": "gsm_0", "mode": "open", "prompt": "p", "followup": "f",
            "answer_text": "42", "gen_max_tokens": 100}
     _, rec, _, _ = _run(tmp_path, row=row, cot={"reasoning": TRACE, "ground_truth": "42"},

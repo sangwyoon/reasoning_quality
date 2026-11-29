@@ -84,7 +84,9 @@ def test_open_ended_runner_sets_module_constant(monkeypatch, name):
     module = importlib.import_module(name)
     monkeypatch.setattr(module, "TOP_LOGPROBS", module.TOP_LOGPROBS)
     assert module.TOP_LOGPROBS == 200
-    _run_main(monkeypatch, module, ["--top_logprobs", "41", "--vocab_size", "1000"])
+    # Token-id teacher forcing needs vLLM; these runners default to another provider.
+    provider = ["--provider", "vllm"] if name.startswith("run_paraphrase_") else []
+    _run_main(monkeypatch, module, ["--top_logprobs", "41", "--vocab_size", "1000"] + provider)
     assert module.TOP_LOGPROBS == 41
 
 

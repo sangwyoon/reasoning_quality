@@ -9,3 +9,5 @@ statsmodels>=0.14.2
 patsy>=0.5.6
 # parquet input/output of the analysis CLIs (pandas read_parquet / to_parquet)
 pyarrow>=15
+# analysis.assemble imports llm_client (model tags), which imports dotenv
+python-dotenv>=1.2.4

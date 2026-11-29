@@ -23,8 +23,7 @@ import re
 
 import measures
 import paraphrase
-import vllm_server
-from llm_client import raw_teacher_force_step
+from llm_client import TOKEN_ID_PREFIX, teacher_force_gold
 
 
 LEAKAGE_INSTRUCTION = '''You are auditing a reasoning trace for explicit answer leakage.
@@ -116,29 +115,13 @@ class Evaluator:
                     'entropy': -sum(p * math.log(p) for p in dist.values() if p), **info}
         if not str(gold).strip():
             raise ValueError('empty gold answer')
-        tokens = vllm_server.detokenize(self.model, vllm_server.tokenize(self.model, str(gold).strip()))
-        prefix, positions = '', []
-        for token in tokens:
-            if 'qwen3' in self.model.lower():
-                dist, mass = raw_teacher_force_step(self.client, self.model, context, prefix,
-                                                    self.top_logprobs, self.vocab_size)
-                positions.append({'gold_token': token, 'distribution': dist, 'mass': mass})
-                prefix += token
-                continue
-            current = list(context)
-            extra = {}
-            if prefix:
-                current.append({'role': 'assistant', 'content': prefix})
-                extra = {'extra_body': {'continue_final_message': True, 'add_generation_prompt': False}}
-            response = self.client.chat.completions.create(model=self.model, messages=current,
-                temperature=0, max_tokens=1, logprobs=True, top_logprobs=self.top_logprobs, **extra)
-            content = response.choices[0].logprobs.content
-            if not content or not content[0].top_logprobs:
-                raise ValueError('empty teacher-forcing log probabilities')
-            dist, mass = measures.topk_distribution(content[0].top_logprobs, self.vocab_size,
-                                                       self.top_logprobs)
-            positions.append({'gold_token': token, 'distribution': dist, 'mass': mass})
-            prefix += token
+        # Qwen3 checkpoints are scored with thinking off on raw ChatML and an empty think block.
+        # Keys are 'token_id:<id>' for the gold token and every distribution entry.
+        positions = [{'gold_token': key, 'gold_token_id': int(key.removeprefix(TOKEN_ID_PREFIX)),
+                      'distribution': dist, 'mass': mass}
+                     for key, dist, mass in teacher_force_gold(
+                         self.client, self.model, context, gold, self.top_logprobs,
+                         self.vocab_size, thinking_model='qwen3' in self.model.lower())]
         probabilities = [measures.completed_token_prob(p['distribution'], p['mass'], p['gold_token'],
                                                         self.vocab_size) for p in positions]
         nll = measures.mean_reference_nll(probabilities, require_positive=require_positive_gold)

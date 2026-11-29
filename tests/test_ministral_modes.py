@@ -114,25 +114,31 @@ def test_direct_intact_perturbed_answer_extraction_use_same_weights_without_thin
     assert calls[2]['messages'][1]['content'] == 'Step 1: altered inference.'
 
 
-@pytest.mark.parametrize('prefix', ['', '4', '42'])
-def test_native_gold_prefix_requests_never_use_qwen_chatml(prefix):
-    client, calls = wrapped(response('4', {'4': .6, '2': .4}))
+@pytest.mark.parametrize('thinking_model', [True, False])
+def test_native_gold_prefix_requests_never_use_qwen_chatml(monkeypatch, thinking_model):
+    import vllm_server
+    rendered = []
+    monkeypatch.setattr(vllm_server, 'tokenize', lambda model, text, add_special_tokens=False:
+                        pytest.fail('raw ChatML') if add_special_tokens else [4, 2])
+    monkeypatch.setattr(vllm_server, 'tokenize_chat', lambda model, messages, kwargs=None:
+                        rendered.append((messages, kwargs)) or [1, 5])
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return NS(choices=[NS(logprobs=NS(top_logprobs=[{'token_id:4': math.log(.6),
+                                                         'token_id:2': math.log(.4)}]))])
+    client = NS(completions=NS(create=create),
+                chat=NS(completions=NS(create=lambda **kw: pytest.fail('chat continuation'))))
     context = [{'role': 'system', 'content': SP}, {'role': 'user', 'content': 'q'},
                {'role': 'assistant', 'content': 'reasoning'}, {'role': 'user', 'content': 'final answer'}]
-    probabilities, mass = llm.raw_teacher_force_step(client, MODEL, context, prefix, 200, 4)
-    assert probabilities == pytest.approx({'4': .6, '2': .4})
-    assert mass == pytest.approx(1.)
-    call = calls[0]
-    assert call['model'] == MODEL and call['logprobs'] is True and call['top_logprobs'] == 200
-    assert call['max_tokens'] == 1 and call['temperature'] == 0
-    assert 'prompt' not in call
-    assert all(message['content'] != SP for message in call['messages'])
-    if prefix:
-        assert call['messages'][-1] == {'role': 'assistant', 'content': prefix}
-        assert call['extra_body'] == {'continue_final_message': True, 'add_generation_prompt': False}
-    else:
-        assert call['messages'][-1] == context[-1]
-        assert 'extra_body' not in call
+    results = llm.teacher_force_gold(client, MODEL, context, '42', 200, 4, thinking_model)
+    assert results[0][1] == pytest.approx({'token_id:4': .6, 'token_id:2': .4})
+    assert results[0][2] == pytest.approx(1.)
+    assert rendered == [(context[1:], None)]  # native template, no reasoning system prompt
+    assert [call['prompt'] for call in calls] == [[1, 5], [1, 5, 4]]
+    assert all(call['model'] == MODEL and call['logprobs'] == 200 and call['max_tokens'] == 1
+               and call['temperature'] == 0 for call in calls)
     assert context[0]['content'] == SP  # Input history was not mutated.
 
 

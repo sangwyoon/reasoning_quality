@@ -90,17 +90,26 @@ def test_thinking_teacher_forcing_uses_raw_prompt(monkeypatch, name):
     module = _load(name)
     monkeypatch.setattr(module, "THINKING_MODEL", True)
     monkeypatch.setattr(module, "PROVIDER", "vllm")
-    monkeypatch.setattr(vllm_server, "tokenize", lambda model, text: [1, 2])
-    monkeypatch.setattr(vllm_server, "detokenize", lambda model, ids: ["4", "2"])
+    monkeypatch.setattr(module, "VOCAB_SIZE", 1000)
+    texts = []
+
+    def tokenize(model, text, add_special_tokens=False):
+        texts.append((text, add_special_tokens))
+        return [9, 9] if add_special_tokens else [4, 2]
+
+    monkeypatch.setattr(vllm_server, "tokenize", tokenize)
+    monkeypatch.setattr(vllm_server, "tokenize_chat", lambda *a, **k: pytest.fail("chat template used"))
     prompts = []
 
     def create(**kw):
         prompts.append(kw["prompt"])
-        logprobs = types.SimpleNamespace(top_logprobs=[{"4": math.log(0.5)}])
+        logprobs = types.SimpleNamespace(top_logprobs=[{"token_id:4": math.log(0.5)}])
         return types.SimpleNamespace(choices=[types.SimpleNamespace(logprobs=logprobs)])
 
     fake = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
     result = module.teacher_force(fake, [{"role": "user", "content": "q"}], "42")
-    assert [tok for tok, _, _ in result] == ["4", "2"]
-    assert prompts[1].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n4")
-    assert result[0][1] == {"4": pytest.approx(0.5)} and result[0][2] == pytest.approx(0.5)
+    assert [tok for tok, _, _ in result] == ["token_id:4", "token_id:2"]
+    raw = [text for text, special in texts if special]
+    assert raw == ["<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"]
+    assert prompts == [[9, 9], [9, 9, 4]]
+    assert result[0][1] == {"token_id:4": pytest.approx(0.5)} and result[0][2] == pytest.approx(0.5)

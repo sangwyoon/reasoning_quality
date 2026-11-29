@@ -158,10 +158,11 @@ def test_paper_protocol_passes_requested_to_topk_distribution(monkeypatch):
         return real(items, vocab_size, requested)
 
     monkeypatch.setattr(measures, 'topk_distribution', spy)
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *a: [10])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *a: ['5'])
-    ev = pp.Evaluator(client(lambda **kw: fake_response('5', [('5', .9), ('6', .05)])), 'toy-1b', 1000,
-                      top_logprobs=7)
+    from runner_stubs import serve_token_ids, token_id_response
+    serve_token_ids(monkeypatch, gold_ids=(10,))
+    ev = pp.Evaluator(client(lambda **kw: fake_response('5', [('5', .9), ('6', .05)]),
+                             teacher_forcing=lambda **kw: token_id_response(((10, .9), (11, .05)))),
+                      'toy-1b', 1000, top_logprobs=7)
     ev.measure(item(benchmark='math', labels=None, ground_truth='5', reasoning='Step 1: a.'),
                'Step 1: a.', generate=False)
     assert seen and set(seen) == {7}

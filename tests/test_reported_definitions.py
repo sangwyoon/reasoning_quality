@@ -265,7 +265,7 @@ def test_paraphrase_mask_mode_refuses_other_mask_ratio(monkeypatch, tmp_path, na
     argv = [name, "--model", UNKNOWN, "--vocab_size", "999", "--mode", "mask",
             "--mask_ratio", "0.105"]
     if name in ("run_paraphrase_math", "run_paraphrase_omnimath"):
-        argv += ["--provider", "litellm"]
+        argv += ["--provider", "vllm"]  # token-id teacher forcing needs vLLM
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(ValueError, match="mask_ratio"):
         module.main()

@@ -65,6 +65,24 @@ def _is_nonbreak_period(text: str, dot: int, next_char: str, same_line: bool) ->
     return same_line and next_char.islower()
 
 
+def _inline_math_end(text: str, opener: int) -> int:
+    """Index of the ``$`` closing inline math opened at ``opener``, or -1 if that ``$`` is literal.
+
+    Pandoc-like, so money ("$2 ... $18") is not math: the opening ``$`` is followed by
+    non-space, and the next unescaped ``$`` on the same line must be preceded by non-space and
+    not followed by a digit.
+    """
+    if text[opener + 1:opener + 2].strip() == "":
+        return -1
+    j = opener + 1
+    while j < len(text) and text[j] != "\n":
+        if text[j] == "$":
+            closes = not text[j - 1].isspace() and not text[j + 1:j + 2].isdigit()
+            return j if closes else -1
+        j += 2 if text[j] == "\\" and text[j + 1:j + 2] != "\n" else 1
+    return -1
+
+
 def split_sentences(trace: str) -> List[str]:
     """Split ``trace`` into sentence segments, losslessly.
 
@@ -80,7 +98,9 @@ def split_sentences(trace: str) -> List[str]:
     * a newline followed by a list marker (``- ``, ``1. ``, ``(a) ``).
 
     Nothing inside LaTeX math (``$..$``, ``$$..$$``, ``\\(..\\)``, ``\\[..\\]``)
-    is split; an unbalanced ``$`` is reset at the next blank line.
+    is split. A single ``$`` opens math only if :func:`_inline_math_end` finds its closer;
+    otherwise it is literal text. An unbalanced ``$$``, ``\\(`` or ``\\[`` is reset at the next
+    blank line.
     """
     n = len(trace)
     segments: List[str] = []
@@ -97,8 +117,10 @@ def split_sentences(trace: str) -> List[str]:
                 closer, i = "$$", i + 2
                 continue
             if ch == "$":
-                closer, i = "$", i + 1
-                continue
+                end = _inline_math_end(trace, i)
+                if end >= 0:
+                    i = end + 1  # nothing inside the span is a boundary
+                    continue
             if trace.startswith("\\(", i):
                 closer, i = "\\)", i + 2
                 continue

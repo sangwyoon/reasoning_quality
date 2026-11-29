@@ -10,9 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag
+from llm_client import create_client, make_model_tag, teacher_force_gold, require_prefix_continuation
 import measures
-import vllm_server
 from paraphrase import split_reasoning_into_steps, duplicate_one_step
 
 load_dotenv()
@@ -116,55 +115,7 @@ def js_divergence(dist_p, mass_p, dist_q, mass_q):
 
 
 def teacher_force_distribution(client, messages, correct_answer):
-    answer_text = correct_answer.strip()
-    if not answer_text:
-        return []
-
-    if PROVIDER == "vllm":
-        correct_tokens = vllm_server.detokenize(MODEL, vllm_server.tokenize(MODEL, answer_text))
-    else:
-        from llm_client import get_tokenizer
-        enc = get_tokenizer(MODEL)
-        token_ids = enc.encode(answer_text)
-        correct_tokens = [enc.decode([tid]) for tid in token_ids]
-
-    if not correct_tokens:
-        return []
-
-    results = []
-    forced_prefix = ""
-
-    for target_token in correct_tokens:
-        msgs = list(messages)
-        extra = {}
-        if forced_prefix:
-            msgs.append({"role": "assistant", "content": forced_prefix})
-            if PROVIDER == "vllm":
-                extra["extra_body"] = {
-                    "continue_final_message": True,
-                    "add_generation_prompt": False,
-                }
-
-        try:
-            resp = client.chat.completions.create(
-                model=MODEL,
-                messages=msgs,
-                temperature=0,
-                max_tokens=1,
-                logprobs=True,
-                top_logprobs=TOP_LOGPROBS,
-                **extra,
-            )
-            if not (resp.choices[0].logprobs and resp.choices[0].logprobs.content):
-                raise ValueError("empty logprobs content")
-            dist, mass = extract_distribution(resp.choices[0].logprobs.content)
-        except Exception as e:
-            raise RuntimeError(f"teacher forcing failed at token {len(results)}: {e}") from e
-
-        results.append((target_token, dist, mass))
-        forced_prefix += target_token
-
-    return results
+    return teacher_force_gold(client, MODEL, messages, correct_answer, TOP_LOGPROBS, VOCAB_SIZE)
 
 
 def duplicate_step(reasoning, seed_str):
@@ -297,6 +248,7 @@ def main():
         MODEL = args.model
     global PROVIDER, TOP_LOGPROBS, VOCAB_SIZE
     PROVIDER = args.provider
+    require_prefix_continuation(PROVIDER)
     if args.workers:
         global MAX_WORKERS
         MAX_WORKERS = args.workers
@@ -317,7 +269,7 @@ def main():
     output_path = output_dir / "kl_dupstep.jsonl"
     measures.write_run_config(
         output_path, model=MODEL, dataset="math_test", phase="kl_dupstep", seed=SEED,
-        mask_ratio=None, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
+        mask_ratio=None, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE, teacher_forcing=measures.TEACHER_FORCING)
 
     data = load_data()
     completed_ids = load_completed_ids(output_path)

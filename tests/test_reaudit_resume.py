@@ -60,26 +60,18 @@ def test_resume_refuses_changed_source_under_old_provenance(runner, monkeypatch,
     assert (tmp_path / 'run/a.jsonl').read_bytes() == before
 
 
-def test_latest_retryable_error_after_success_is_rerun(runner, monkeypatch, tmp_path):
+def test_retryable_error_after_success_is_not_rerun(runner, monkeypatch, tmp_path):
+    # A rerun would store a second success, which analysis.valid_records rejects.
     assert runner.main(_args()) == 0
     output = tmp_path / 'run/a.jsonl'
     retry = dict(model='toy-1b', benchmark='mmlu', question_id='001',
                  error='transient connection failure', error_kind=None)
     with output.open('a') as stream:
         stream.write(json.dumps(retry) + '\n')
-    original = runner.run_item
-    calls = []
-
-    def counted(record, *args, **kwargs):
-        calls.append(record['question_id'])
-        return original(record, *args, **kwargs)
-
-    monkeypatch.setattr(runner, 'run_item', counted)
+    before = output.read_bytes()
+    monkeypatch.setattr(runner, 'run_item', _forbid_client)
     assert runner.main(_args()) == 0
-    rows = [json.loads(line) for line in output.read_text().splitlines()]
-    assert calls == ['001']
-    assert len(rows) == 3
-    assert rows[-1]['error'] is None
+    assert output.read_bytes() == before
 
 
 @pytest.mark.parametrize('field', ['prompt', 'direct_prompt', 'followup', 'reasoning', 'ground_truth'])

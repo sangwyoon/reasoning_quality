@@ -210,6 +210,23 @@ def _warn_if_topk_capped(returned: int, requested: Optional[int], vocab_size: in
           "topk_count shows the returned size)", file=sys.stderr)
 
 
+_DUPLICATE_TOKEN_TEXT = ("duplicate returned token text; distinct vocabulary entries require "
+                         "distinct identities")
+
+
+def _topk_entries(items: Iterable[Any]) -> list[tuple[str, float]]:
+    """Returned ``(token, probability)`` entries in order; duplicates are kept."""
+    entries = []
+    for item in items:
+        token, logprob = _item_fields(item)
+        if math.isnan(logprob) or logprob > 0:
+            raise ValueError("log probabilities must be nonpositive and not NaN")
+        entries.append((token, math.exp(logprob)))
+    if not entries:
+        raise ValueError("empty returned top-k distribution")
+    return entries
+
+
 def topk_distribution(items: Iterable[Any], vocab_size: int,
                       requested: Optional[int] = None) -> tuple[dict[str, float], float]:
     """Extract explicit top-k entries without silently merging token identities.
@@ -217,19 +234,12 @@ def topk_distribution(items: Iterable[Any], vocab_size: int,
     Text-only logprob responses cannot distinguish two token IDs decoding to
     the same text. Reject that ambiguous representation instead of overwriting
     an entry while still counting both entries in the residual denominator.
+    Open-ended teacher forcing keys entries by token id, so duplicates cannot occur there.
     """
-    distribution = {}
-    for item in items:
-        token, logprob = _item_fields(item)
-        if token in distribution:
-            raise MeasureError(
-                "duplicate returned token text; distinct vocabulary entries require distinct identities",
-                KIND_DUPLICATE_TOKEN_TEXT)
-        if math.isnan(logprob) or logprob > 0:
-            raise ValueError("log probabilities must be nonpositive and not NaN")
-        distribution[token] = math.exp(logprob)
-    if not distribution:
-        raise ValueError("empty returned top-k distribution")
+    entries = _topk_entries(items)
+    distribution = dict(entries)
+    if len(distribution) != len(entries):
+        raise MeasureError(_DUPLICATE_TOKEN_TEXT, KIND_DUPLICATE_TOKEN_TEXT)
     mass = math.fsum(distribution.values())
     distribution, mass, _ = _normalized_completion(distribution, mass, vocab_size)
     _warn_if_topk_capped(len(distribution), requested, vocab_size)
@@ -261,9 +271,17 @@ def choice_distribution(
     if not labels or len(set(labels)) != len(labels) or any(not lab for lab in labels):
         raise ValueError("valid_labels must contain distinct nonempty labels")
     observed: dict[str, float] = {}
-    explicit, topk_mass = topk_distribution(top_logprobs_items, vocab_size, MC_TOP_LOGPROBS)
-    for token, prob in explicit.items():
-        label = normalize_choice_token(token)
+    # Entries are keyed by position: several ids may decode to the same text (Gemma has many
+    # ids decoding to U+FFFD). That is ambiguous only when the text is a choice label.
+    entries = _topk_entries(top_logprobs_items)
+    texts = [token for token, _ in entries]
+    if any(texts.count(token) > 1 and normalize_choice_token(token) in labels for token in set(texts)):
+        raise MeasureError(_DUPLICATE_TOKEN_TEXT, KIND_DUPLICATE_TOKEN_TEXT)
+    explicit = {index: prob for index, (_, prob) in enumerate(entries)}
+    explicit, topk_mass, _ = _normalized_completion(explicit, math.fsum(explicit.values()), vocab_size)
+    _warn_if_topk_capped(len(explicit), MC_TOP_LOGPROBS, vocab_size)
+    for index, prob in explicit.items():
+        label = normalize_choice_token(texts[index])
         if label in labels:
             observed[label] = observed.get(label, 0.0) + prob
 
@@ -549,11 +567,34 @@ def print_paired_metric_summary(records):
               f"JS={penalty:.4f}")
 
 
+_SOURCE_SUFFIXES = ('.py', '.sh', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg')
+# Outside git nothing says what is ignored; skip local environments, data and run outputs.
+_NON_SOURCE_DIRS = ('__pycache__', 'results', 'out', 'venv', 'env', 'site-packages', 'node_modules',
+                    'logs', 'data')
+
+
+def _git_source_files(root: Path) -> Optional[list[Path]]:
+    """Tracked plus untracked, not gitignored files under ``root``; None outside a git work tree."""
+    try:
+        listed = subprocess.run(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                                cwd=root, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    names = {name for name in listed.stdout.decode('utf-8', 'surrogateescape').split('\0') if name}
+    return [root / name for name in names]
+
+
 def source_identity():
-    """Hash actual source bytes, including uncommitted/untracked source files."""
+    """Hash actual source bytes, including uncommitted/untracked, not gitignored source files."""
     root = Path(__file__).resolve().parent
-    files = sorted(p for p in root.rglob('*') if p.is_file()
-                   and p.suffix in ('.py', '.sh', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg')
+    candidates = _git_source_files(root)
+    in_git = candidates is not None
+    if not in_git:
+        candidates = [p for p in root.rglob('*')
+                      if not any(part in _NON_SOURCE_DIRS for part in p.relative_to(root).parts)]
+    files = sorted(p for p in candidates if p.is_file() and p.suffix in _SOURCE_SUFFIXES
                    and not any(part.startswith('.') or part in ('__pycache__', 'results', 'out')
                                for part in p.relative_to(root).parts))
     digest = hashlib.sha256()
@@ -565,8 +606,11 @@ def source_identity():
         dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         dirty = None
+    scope = ('git tracked or untracked, not gitignored' if in_git else
+             'no git work tree; excluding ' + '/'.join(_NON_SOURCE_DIRS) + ',')
     return {'source_sha256': digest.hexdigest(),
-            'source_hash_scope': 'non-hidden .py/.sh/.txt/.yaml/.yml/.toml/.ini/.cfg files excluding results/out/__pycache__',
+            'source_hash_scope': f'{scope} non-hidden .py/.sh/.txt/.yaml/.yml/.toml/.ini/.cfg files '
+                                 'excluding results/out/__pycache__',
             'source_file_count': len(files), 'git_dirty': dirty}
 
 
@@ -666,15 +710,22 @@ def write_run_config(path: Any, **fields: Any) -> Path:
 # Measurement settings that apply to every phase (CoT and direct included); results written
 # under another value cannot be resumed. mask_ratio / n_probes only concern the perturbation
 # phases and are checked by ``check_mask_ratio`` (CoT/direct outputs are reused across ratios).
-_RESUME_KEYS = ("top_logprobs", "vocab_size", "dataset_revision")
+# The protocol keys (judge, mode, editor, seed, sentence rate) are compared only when the existing
+# config records them. ``teacher_forcing`` must be recorded: results written before token-id
+# teacher forcing lack it and cannot be resumed by a token-id runner.
+TEACHER_FORCING = "token_ids"
+_REQUIRED_RESUME_KEYS = ("teacher_forcing",)
+_RESUME_KEYS = ("top_logprobs", "vocab_size", "dataset_revision", "judge_model", "thinking_model",
+                "editor_model", "seed", "sentence_rate") + _REQUIRED_RESUME_KEYS
 
 
 def check_resume_config(directory: Any, **expected: Any) -> None:
     """ValueError if ``directory`` holds results whose recorded settings differ from ``expected``.
 
     Only keys given with a value other than None are compared. A missing recorded
-    ``mask_ratio`` / ``n_probes`` counts as different; a missing ``top_logprobs`` /
-    ``vocab_size`` (configs written before they were recorded) is not a mismatch.
+    ``mask_ratio`` / ``n_probes`` / ``teacher_forcing`` counts as different; a missing
+    ``top_logprobs`` / ``vocab_size`` or protocol key (configs written before they were
+    recorded) is not a mismatch.
     Without results or ``run_config.json`` nothing is checked.
     """
     directory = Path(directory)
@@ -684,7 +735,8 @@ def check_resume_config(directory: Any, **expected: Any) -> None:
     recorded = json.loads(config.read_text())
     for key, value in expected.items():
         # An unpinned run (revision None) must not resume pinned results, so None is compared for it.
-        if (value is None and key != "dataset_revision") or (key in _RESUME_KEYS and key not in recorded):
+        if (value is None and key != "dataset_revision") or (
+                key in _RESUME_KEYS and key not in _REQUIRED_RESUME_KEYS and key not in recorded):
             continue
         if recorded.get(key) != value:
             raise ValueError(

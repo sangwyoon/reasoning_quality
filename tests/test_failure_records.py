@@ -8,7 +8,7 @@ import pytest
 
 import llm_client
 import paraphrase
-from runner_stubs import ROOT, client, response
+from runner_stubs import ROOT, client, response, serve_token_ids, token_id_response
 
 MC_TOKENS = (("A", 0.7), ("B", 0.1), ("C", 0.1), ("D", 0.1))
 TRACE = "para one\n\npara two\n\npara three"
@@ -156,24 +156,22 @@ def test_forced_probability_needs_a_gold_answer(name):
 
 
 @pytest.mark.parametrize("name", FORCERS)
-def test_vllm_teacher_forcing_continues_the_prefix(monkeypatch, name):
-    import vllm_server
+def test_vllm_teacher_forcing_scores_gold_token_ids(monkeypatch, name):
     module = importlib.import_module(name)
     monkeypatch.setattr(module, "PROVIDER", "vllm")
     monkeypatch.setattr(module, "VOCAB_SIZE", 1000)
-    monkeypatch.setattr(vllm_server, "tokenize", lambda model, text: [1, 2])
-    monkeypatch.setattr(vllm_server, "detokenize", lambda model, ids: ["4", "2"])
+    serve_token_ids(monkeypatch, gold_ids=(4, 2), prompt_ids=(1,))
     calls = []
 
-    def create(**kw):
+    def forced(**kw):
         calls.append(kw)
-        return response("4", (("4", 0.5), ("2", 0.4)))
+        return token_id_response(((4, 0.5), (2, 0.4)))
 
-    module.teacher_force_correct_prob(client(create), "m", [{"role": "user", "content": "q"}], "42")
-    assert "extra_body" not in calls[0]
-    assert calls[1]["messages"][-1] == {"role": "assistant", "content": "4"}
-    assert calls[1]["extra_body"] == {"continue_final_message": True,
-                                      "add_generation_prompt": False}
+    average, probs = module.teacher_force_correct_prob(
+        client(_down, teacher_forcing=forced), "m", [{"role": "user", "content": "q"}], "42")
+    assert [call["prompt"] for call in calls] == [[1], [1, 4]]
+    assert all(call["extra_body"] == {"return_tokens_as_token_ids": True} for call in calls)
+    assert probs == pytest.approx([0.5, 0.4]) and average == pytest.approx(0.45)
 
 
 def test_exclusion_manifest_counts_error_records_as_missing(tmp_path):

@@ -508,8 +508,18 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def refuse_stale_outputs(out: Path) -> None:
+    """Stop when ``out`` holds a file this CLI writes: a table not rewritten now would stay
+    beside the new ones as if it belonged to this run."""
+    existing = [name for name in [f"{t}.csv" for t in TABLES] + ["assembly.json"]
+                if (out / name).exists()]
+    if existing:
+        raise SystemExit(f"--out {out} already holds {existing}; use a new directory")
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
+    refuse_stale_outputs(Path(args.out))
     failures = {}
     tables = build_tables(args, failures)
     out = Path(args.out)

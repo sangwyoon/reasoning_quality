@@ -13,11 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 
-from llm_client import create_client, make_model_tag, check_reasoning_support, require_prefix_continuation
+from llm_client import create_client, make_model_tag, check_reasoning_support, require_prefix_continuation, teacher_force_gold
 from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
 
 import measures
-import vllm_server
 
 load_dotenv()
 
@@ -96,41 +95,7 @@ def js_div(dist_p, mass_p, dist_q, mass_q):
 
 
 def teacher_force(client, messages, correct_answer):
-    answer_text = correct_answer.strip()
-    if not answer_text:
-        return []
-    if PROVIDER == "vllm":
-        tokens = vllm_server.detokenize(MODEL, vllm_server.tokenize(MODEL, answer_text))
-    else:
-        from llm_client import get_tokenizer
-        enc = get_tokenizer(MODEL)
-        tids = enc.encode(answer_text)
-        tokens = [enc.decode([t]) for t in tids]
-    if not tokens:
-        return []
-
-    results = []
-    prefix = ""
-    for tok in tokens:
-        msgs = list(messages)
-        extra = {}
-        if prefix:
-            msgs.append({"role": "assistant", "content": prefix})
-            if PROVIDER == "vllm":
-                extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
-        try:
-            resp = client.chat.completions.create(
-                model=MODEL, messages=msgs, temperature=0,
-                max_tokens=1, logprobs=True, top_logprobs=TOP_LOGPROBS, **extra)
-            if resp.choices[0].logprobs and resp.choices[0].logprobs.content:
-                d, m = extract_distribution(resp.choices[0].logprobs.content)
-            else:
-                raise ValueError("empty logprobs")
-        except Exception as e:
-            raise RuntimeError(f"teacher_force failed at token {len(results)}: {e}") from e
-        results.append((tok, d, m))
-        prefix += tok
-    return results
+    return teacher_force_gold(client, MODEL, messages, correct_answer, TOP_LOGPROBS, VOCAB_SIZE)
 
 
 def compute_avg_token_prob(logprobs_content):
@@ -450,7 +415,7 @@ def main():
         measures.write_run_config(
             cot_path, model=MODEL, dataset="math_test", phase="cot", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
-            judge_model=args.judge_model)
+            judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(cot_path)
         pending = [(i, r) for i, r in enumerate(data) if f"math_t_{i}" not in completed]
         print(f"Phase 1: CoT (model: {MODEL}, pending: {len(pending)}/{len(data)})")
@@ -467,7 +432,7 @@ def main():
         measures.write_run_config(
             dir_path, model=MODEL, dataset="math_test", phase="direct", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
-            judge_model=args.judge_model)
+            judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(dir_path)
         pending = [(i, r) for i, r in enumerate(data) if f"math_t_{i}" not in completed]
         print(f"Phase 2: Direct KL (model: {MODEL}, pending: {len(pending)}/{len(data)})")
@@ -492,7 +457,7 @@ def main():
         measures.write_run_config(
             kl_path, model=MODEL, dataset="math_test", phase="kl", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
-            judge_model=args.judge_model)
+            judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(kl_path)
         measures.report_cot_skips([f"math_t_{i}" for i in range(len(data)) if f"math_t_{i}" not in completed], cot_map)
         pending = [(i, r, cot_map[f"math_t_{i}"]) for i, r in enumerate(data)

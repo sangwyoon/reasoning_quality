@@ -17,9 +17,8 @@ from paraphrase import (
     TokenMasker,
     select_steps_to_paraphrase,
 )
-from llm_client import create_client, make_model_tag, get_tokenizer, resolve_tiktoken_vocab_size
+from llm_client import create_client, make_model_tag, resolve_tiktoken_vocab_size, teacher_force_gold, require_prefix_continuation
 import measures
-import vllm_server
 
 load_dotenv()
 
@@ -69,56 +68,11 @@ def compute_avg_token_prob(logprobs_content):
 def teacher_force_correct_prob(client, model, messages_before_answer, correct_answer):
     if not correct_answer or not correct_answer.strip():
         raise ValueError("empty gold answer; nothing to teacher-force")
-
-    if PROVIDER == "vllm":
-        correct_tokens = vllm_server.detokenize(model, vllm_server.tokenize(model, correct_answer.strip()))
-    else:
-        enc = get_tokenizer(model)
-        correct_tokens = [enc.decode([tid]) for tid in enc.encode(correct_answer.strip())]
-
-    if not correct_tokens:
-        raise ValueError("no answer tokens to teacher-force")
-
-    token_probs = []
-    forced_prefix = ""
-
-    for target_token in correct_tokens:
-        msgs = list(messages_before_answer)
-        extra = {}
-        if forced_prefix:
-            msgs.append({"role": "assistant", "content": forced_prefix})
-            if PROVIDER == "vllm":
-                extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
-
-        try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=msgs,
-                temperature=0,
-                max_tokens=1,
-                logprobs=True,
-                top_logprobs=TOP_LOGPROBS,
-                **extra,
-            )
-
-            if not (resp.choices[0].logprobs and resp.choices[0].logprobs.content):
-                raise ValueError("empty logprobs content")
-            dist = {}
-            mass = 0.0
-            for top_lp in resp.choices[0].logprobs.content[0].top_logprobs:
-                p = math.exp(top_lp.logprob)
-                dist[top_lp.token] = p
-                mass += p
-            token_probs.append(measures.completed_token_prob(dist, mass, target_token, VOCAB_SIZE))
-
-        except Exception as e:
-            raise RuntimeError(
-                f"teacher forcing failed at token {len(token_probs)}: {e}") from e
-
-        forced_prefix += target_token
-
-    avg_prob = sum(token_probs) / len(token_probs)
-    return avg_prob, token_probs
+    positions = teacher_force_gold(client, model, messages_before_answer, correct_answer,
+                                   TOP_LOGPROBS, VOCAB_SIZE)
+    token_probs = [measures.completed_token_prob(dist, mass, key, VOCAB_SIZE)
+                   for key, dist, mass in positions]
+    return sum(token_probs) / len(token_probs), token_probs
 
 
 def load_data():
@@ -356,7 +310,7 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
     measures.write_run_config(
         output_path, model=model, dataset="math", phase=mode_label, seed=seed,
         mask_ratio=mask_ratio if paraphrase_mode == "mask" else None, n_probes=1,
-        top_logprobs=TOP_LOGPROBS, num_paraphrase=num_paraphrase, judge_model=JUDGE_MODEL, vocab_size=VOCAB_SIZE)
+        top_logprobs=TOP_LOGPROBS, num_paraphrase=num_paraphrase, judge_model=JUDGE_MODEL, vocab_size=VOCAB_SIZE, teacher_forcing=measures.TEACHER_FORCING)
 
     print(f"Loading MATH questions from {DATA_PATH}...")
     dataset = load_data()
@@ -424,6 +378,7 @@ def main():
 
     global PROVIDER
     PROVIDER = args.provider
+    require_prefix_continuation(PROVIDER)
     TOP_LOGPROBS = args.top_logprobs
     if args.workers:
         global MAX_WORKERS

@@ -1,11 +1,11 @@
 """Unified LLM client for OpenAI, LiteLLM, and vLLM."""
 
-import math
 import os
 
 from dotenv import load_dotenv
 
 import measures
+import vllm_server
 
 load_dotenv()
 
@@ -315,10 +315,10 @@ def check_reasoning_support(model: str, provider: str, thinking_model: bool = Fa
 
 
 def require_prefix_continuation(provider: str) -> None:
-    """Open-ended teacher forcing must continue the gold prefix, which needs vLLM."""
+    """Open-ended teacher forcing scores gold token ids on a vLLM server (``teacher_force_gold``)."""
     if provider != "vllm":
         raise ValueError(
-            f"teacher forcing needs --provider vllm; {provider!r} cannot continue the gold prefix")
+            f"teacher forcing needs --provider vllm; {provider!r} cannot score gold token ids")
 
 
 def reasoning_protocol(model: str) -> str:
@@ -328,41 +328,64 @@ def reasoning_protocol(model: str) -> str:
     return 'qwen_enable_thinking' if 'qwen3' in model.lower() else 'standard_instruction'
 
 
-def raw_teacher_force_step(client, model, messages, prefix, top_logprobs, vocab_size=None):
-    """One teacher-forced position on a thinking model with thinking off.
+TOKEN_ID_PREFIX = "token_id:"
 
-    Qwen uses raw ChatML with an empty think block. Ministral instead uses its
-    native chat template and assistant-prefix continuation, without the
-    reasoning system prompt. Returns ``(distribution, observed_mass)``.
+
+def teacher_force_prompt_ids(model: str, messages: list, thinking_model: bool = False) -> list[int]:
+    """Prompt ids that end where the answer begins, rendered by the vLLM server.
+
+    Qwen3 thinking checkpoints use raw ChatML with an empty think block (thinking off).
+    Ministral Reasoning uses its native template without the reasoning system prompt. Any other
+    model uses its chat template with the generation prompt; Qwen3 there with thinking off,
+    as the shared client requests. The template writes BOS, so none is added on top.
     """
     if is_ministral_reasoning(model):
-        context = list(messages)
-        extra = thinking_kwargs(True, False)['extra_body']
-        if prefix:
-            context.append({'role': 'assistant', 'content': prefix})
-            extra.update(continue_final_message=True, add_generation_prompt=False)
-        response = client.chat.completions.create(model=model, messages=context,
-            temperature=0, max_tokens=1, logprobs=True, top_logprobs=top_logprobs,
-            extra_body=extra)
-        logprobs = response.choices[0].logprobs
-        content = getattr(logprobs, 'content', None)
-        if not content or not content[0].top_logprobs:
-            raise ValueError('empty logprobs')
-        if vocab_size is not None:
-            return measures.topk_distribution(content[0].top_logprobs, vocab_size, top_logprobs)
-        dist = {entry.token: math.exp(entry.logprob) for entry in content[0].top_logprobs}
-        return dist, sum(dist.values())
-    turns = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
-    prompt = f"{turns}<|im_start|>assistant\n{_EMPTY_THINK_BLOCK}{prefix}"
-    resp = client.completions.create(
-        model=model, prompt=prompt, temperature=0, max_tokens=1, logprobs=top_logprobs)
-    logprobs = resp.choices[0].logprobs
-    if not (logprobs and logprobs.top_logprobs):
+        system_prompt = _VLLMClient._Chat._Completions.MISTRAL_REASONING_SP
+        context = [m for m in messages
+                   if not (m.get('role') == 'system' and m.get('content') == system_prompt)]
+        return vllm_server.tokenize_chat(model, context)
+    if thinking_model:
+        turns = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        # Same special-token handling as the text completion request this replaces.
+        return vllm_server.tokenize(model, f"{turns}<|im_start|>assistant\n{_EMPTY_THINK_BLOCK}",
+                                    add_special_tokens=True)
+    kwargs = {'enable_thinking': False} if 'qwen3' in model.lower() else None
+    return vllm_server.tokenize_chat(model, messages, kwargs)
+
+
+def _token_id_distribution(response, vocab_size: int, top_logprobs: int):
+    """Top-k of one completion position keyed by ``token_id:<id>``; text keys are rejected."""
+    logprobs = response.choices[0].logprobs
+    top = getattr(logprobs, 'top_logprobs', None)
+    if not top or not top[0]:
         raise ValueError("empty logprobs")
-    if vocab_size is not None:
-        from types import SimpleNamespace
-        return measures.topk_distribution([
-            SimpleNamespace(token=token, logprob=lp)
-            for token, lp in logprobs.top_logprobs[0].items()], vocab_size, top_logprobs)
-    dist = {token: math.exp(lp) for token, lp in logprobs.top_logprobs[0].items()}
-    return dist, sum(dist.values())
+    if not all(str(key).startswith(TOKEN_ID_PREFIX) for key in top[0]):
+        raise ValueError("server did not return token_id keys (return_tokens_as_token_ids)")
+    items = [(key, logprob) for key, logprob in top[0].items()]
+    return measures.topk_distribution(items, vocab_size, top_logprobs)
+
+
+def teacher_force_gold(client, model, messages, gold, top_logprobs, vocab_size, thinking_model=False):
+    """Teacher-force ``gold`` after ``messages``; one ``(gold_key, distribution, mass)`` per token.
+
+    The gold answer is tokenized once and its ids are appended to the rendered prompt ids, so
+    no chat template can trim or re-tokenize a gold prefix. Each position is one
+    ``/v1/completions`` request on a token-id prompt; entries and the gold key are
+    ``token_id:<id>``, so distinct ids never collide. An empty gold answer gives ``[]``.
+    """
+    text = str(gold).strip()
+    if not text:
+        return []
+    gold_ids = vllm_server.tokenize(model, text)
+    prompt = teacher_force_prompt_ids(model, messages, thinking_model)
+    results = []
+    for position, gold_id in enumerate(gold_ids):
+        try:
+            response = client.completions.create(
+                model=model, prompt=prompt + gold_ids[:position], temperature=0, max_tokens=1,
+                logprobs=top_logprobs, extra_body={'return_tokens_as_token_ids': True})
+            dist, mass = _token_id_distribution(response, vocab_size, top_logprobs)
+        except Exception as e:
+            raise RuntimeError(f"teacher forcing failed at token {position}: {e}") from e
+        results.append((f"{TOKEN_ID_PREFIX}{gold_id}", dist, mass))
+    return results

@@ -1,7 +1,9 @@
 """Evaluate existing traces under the paper protocol; all input items are processed.
 
-Rerunning with the same --out and settings evaluates only the items whose last
-record has an error and appends their new records.
+Rerunning with the same --out and settings evaluates only the items without an
+error-free or final-rejection record and appends their new records. The exit status
+is 1 when a retryable error record is written, or when final rejections exceed
+--max_final_rejection_rate of the items processed.
 
 No benchmark subsampling. Probe and validation-edit counts are explicit run
 settings; the manuscript does not specify their counts.
@@ -113,13 +115,14 @@ def main(argv=None):
             p.error('input manifest changed or stored manifest fingerprint is absent; use a new output')
         if stored.get('source_sha256') != measures.source_identity()['source_sha256']:
             p.error('source revision changed or stored source fingerprint is absent; use a new output')
-        latest = {}
         for r in measures.read_jsonl(out):
             key = (str(r['benchmark']), str(r['question_id']))
             if key not in seen or r.get('model') != a.model:
                 p.error('output contains records outside this checkpoint/input manifest')
-            latest[key] = r
-        completed = {key for key, r in latest.items() if measures.is_completed_record(r)}
+            # Any earlier clean (or final) record completes the key, as in the other runners:
+            # a rerun after a success would store a second success, which analysis rejects.
+            if measures.is_completed_record(r):
+                completed.add(key)
     check_reasoning_support(a.model, 'vllm', generates_trace=False)
     editor = audit = None
     if a.n_validation_edits or a.audit_leakage:
@@ -130,7 +133,6 @@ def main(argv=None):
     evaluator = Evaluator(create_client('vllm'), a.model, a.vocab_size,
                           measures.openai_judge(a.judge_model))
     if resuming:
-        measures.track_output(out)  # terminate a truncated last line so the next append is not glued on
         config_path = (config_dir / 'run_config.json').relative_to(out.parent)
     else:
         config_path = measures.write_run_config(config_dir, **stored_settings(a), top_logprobs=200,
@@ -138,7 +140,7 @@ def main(argv=None):
             reasoning_protocol=reasoning_protocol(a.model),answer_thinking=False,
             masking_unit='whitespace', editor_temperature=None,
             agreement_definition='exact stripped final-answer equality').relative_to(out.parent)
-    failed = 0
+    measures.track_output(out)  # terminates a truncated last line before anything is appended
     with out.open('a') as sink:
         for item in items:
             if (str(item['benchmark']), str(item['question_id'])) in completed:
@@ -147,8 +149,6 @@ def main(argv=None):
                 result = run_item(item, evaluator, seed=a.seed, n_probes=a.n_probes,
                     mask_ratio=a.mask_ratio, editor=editor, n_validation_edits=a.n_validation_edits, audit=audit)
                 steps = result['step_errors']
-                if steps:
-                    failed += 1
                 error = '; '.join(f'{k}: {v}' for k, v in steps.items()) or None
                 # The semantic editor is unseeded: a rerun draws different edits, so a
                 # validation_edits error is never final, whatever its kind or the other steps'.
@@ -160,12 +160,15 @@ def main(argv=None):
                 result.update(model=a.model, error=error, error_kind=error_kind,
                               run_config=str(config_path))
             except Exception as exc:
-                failed += 1
                 result = {key: item[key] for key in ('question_id', 'model', 'family', 'benchmark', 'scale_b')}
                 result.update(error=measures.describe_exception(exc),
                               error_kind=measures.error_kind(exc), run_config=str(config_path))
             sink.write(measures.dumps_record(result) + '\n'); sink.flush()
-    return 1 if failed else 0
+    try:
+        measures.exit_on_failures([])
+    except SystemExit as exc:
+        return exc.code
+    return 0
 
 
 if __name__ == '__main__':

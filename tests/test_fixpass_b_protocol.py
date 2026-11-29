@@ -112,11 +112,12 @@ def test_necessity_without_last_step_sign():
 
 
 def test_open_tail_mass_is_mean_of_one_minus_mass(monkeypatch):
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *a: [10, 11])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *a: ['a', 'b'])
-    replies = iter([[('a', .4), ('x', .3)], [('b', .3), ('x', .2)]])
-    from runner_stubs import client
-    evaluator = pp.Evaluator(client(lambda **kw: fake_response('a', next(replies))), 'toy-1b', 100)
+    from runner_stubs import client, serve_token_ids, token_id_response
+    serve_token_ids(monkeypatch, gold_ids=(10, 11))
+    replies = iter([[(10, .4), (99, .3)], [(11, .3), (99, .2)]])
+    evaluator = pp.Evaluator(client(lambda **kw: fake_response('a', [('a', 1.)]),
+                                    teacher_forcing=lambda **kw: token_id_response(next(replies))),
+                             'toy-1b', 100)
     result = evaluator.measure(item(labels=None, ground_truth='ab'), generate=False)
     assert result['tail_mass'] == pytest.approx(((1 - .7) + (1 - .5)) / 2)
 

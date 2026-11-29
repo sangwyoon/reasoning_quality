@@ -90,6 +90,9 @@ def endpoint_test(beta, covariance, lo, hi, outcome, df):
             **_df_fields(df)}
 
 
+N_FIXED_EFFECTS = 3  # intercept, s, s2
+
+
 def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
     import statsmodels.formula.api as smf
     if cells['scale_b'].nunique() < 3:
@@ -118,8 +121,13 @@ def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
             break
         except (ValueError, np.linalg.LinAlgError) as exc:
             failures.append({'specification': specification, 'error': str(exc)})
+    n_subtasks = int(cells['subtask_id'].nunique())
+    residual_df = len(cells) - N_FIXED_EFFECTS
+    counts = {'n_subtasks': n_subtasks, 'residual_df': residual_df}
     if fit is None:
-        return {'error': 'both mixed models failed', 'attempts': failures}
+        message = ('both mixed models failed' if len(failures) > 1 else
+                   f"mixed model failed ({failures[0]['specification']} was the only specification tried)")
+        return {'error': message, 'attempts': failures, **counts}
     b = fit.fe_params
     se = float(fit.bse['s2'])
     signed = (-1 if outcome == 'necessity' else 1) * float(b['s2']) / se
@@ -136,7 +144,14 @@ def mixed_fit(cells, outcome, endpoint_df=DEFAULT_ENDPOINT_DF):
         'beta2': float(b['s2']), 'se_beta2': se,
         'p_two_sided_normal': float(2 * stats.norm.sf(abs(signed))),
         'p_directional_normal': float(stats.norm.sf(signed)),
-        'warnings': fit_warnings, 'fallback_attempts': failures}
+        'warnings': fit_warnings, 'fallback_attempts': failures, **counts,
+        'degenerate_random_effect': n_subtasks < 2}
+    # One subtask leaves no between-subtask variance to estimate: s and s2 are then OLS estimates
+    # on the n_cells cells, for which the normal reference is anti-conservative.
+    if result['degenerate_random_effect']:
+        has_df = residual_df > 0
+        result['p_two_sided_t'] = float(2 * stats.t.sf(abs(signed), residual_df)) if has_df else None
+        result['p_directional_t'] = float(stats.t.sf(signed, residual_df)) if has_df else None
     # Appendix B.2 specifies t statistics but leaves their df unspecified.
     if endpoint_df is not None:
         # A degenerate endpoint standard error must not discard the fitted beta2/se.
@@ -288,7 +303,11 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
         from analysis.statistical_contrasts import correctness_report
         correctness = correctness_report(frame,covariance=correctness_covariance,size_transform=correctness_size)
     return {'mixed_effects': rows, 'confidence_adjustment': adjusted, 'correctness':correctness,
-            'config': {'min_valid': min_valid, 'endpoint_df': _df_fields(endpoint_df)['df'],
+            'config': {'min_valid': min_valid,
+                       # leakage_excluded keeps audited non-leaking rows only; unaudited rows drop too.
+                       'n_unaudited_excluded': (int(frame['leakage'].isna().sum())
+                                                if 'leakage' in frame else None),
+                       'endpoint_df': _df_fields(endpoint_df)['df'],
                        'endpoint_df_reference': _df_fields(endpoint_df)['reference'],
                        'endpoint_df_default': 'not run until t reference df is supplied',
                        'spline_df': spline_df, 'spline_df_default': DEFAULT_SPLINE_DF,

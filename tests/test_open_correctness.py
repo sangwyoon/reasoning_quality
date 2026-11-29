@@ -6,7 +6,7 @@ import openai
 import pytest
 
 import measures
-from runner_stubs import ROOT, client, response
+from runner_stubs import ROOT, client, response, serve_token_ids
 
 GOLD = "1/2"
 
@@ -25,14 +25,6 @@ RUNNERS = ["run_math_test", "run_math_qwen3", "run_gsm8k", "run_omnimath", "run_
            "run_paraphrase_math", "run_paraphrase_omnimath"]
 
 
-class _Tokenizer:
-    def encode(self, text):
-        return [0]
-
-    def decode(self, ids):
-        return GOLD
-
-
 def _is_correct(monkeypatch, tmp_path, name, answer, judge_model, judge_create):
     """Process one item with a fake model; the judge client is ``openai.OpenAI``."""
     module = importlib.import_module(name)
@@ -44,12 +36,10 @@ def _is_correct(monkeypatch, tmp_path, name, answer, judge_model, judge_create):
 
     monkeypatch.setattr(openai, "OpenAI", lambda *a, **k: client(create))
     monkeypatch.setattr(module, "JUDGE", measures.openai_judge(judge_model), raising=False)
-    monkeypatch.setattr(module, "PROVIDER", "openai")
+    monkeypatch.setattr(module, "PROVIDER", "vllm")
     monkeypatch.setattr(module, "VOCAB_SIZE", 1000, raising=False)
     monkeypatch.setattr(module, "THINKING_MODEL", False, raising=False)
-    import llm_client
-    monkeypatch.setattr(llm_client, "get_tokenizer", lambda model: _Tokenizer())
-    monkeypatch.setattr(module, "get_tokenizer", lambda model: _Tokenizer(), raising=False)
+    serve_token_ids(monkeypatch)
 
     model_calls = []
 

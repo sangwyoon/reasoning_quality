@@ -9,7 +9,8 @@ import pytest
 import paper_protocol as pp
 from analysis import evaluation_records, table4, predictive_value
 from run_paper_evaluation import validate_item
-from runner_stubs import client, response
+from runner_stubs import client, response, serve_token_ids, token_id_response
+from runner_stubs import client as stub_client
 
 
 def item(**updates):
@@ -62,34 +63,39 @@ def test_mc_pipeline_uses_separate_probes_and_matches_converter():
 
 
 def test_open_teacher_forcing_retains_gold_prefix_and_complete_positions(monkeypatch):
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *a: [10, 11])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *a: ['a', 'b'])
+    serve_token_ids(monkeypatch, gold_ids=(10, 11), prompt_ids=(1, 2))
     calls = []
-    def create(**kw):
+    def forced(**kw):
         calls.append(kw)
-        return fake_response('ab', [('a', .4), ('b', .3)])
-    evaluator = pp.Evaluator(client(create), 'toy-1b', 10, judge=lambda *a: True)
+        return token_id_response(((10, .4), (11, .3)))
+    evaluator = pp.Evaluator(client(lambda **kw: pytest.fail('chat request'), teacher_forcing=forced),
+                             'toy-1b', 10, judge=lambda *a: True)
     result = evaluator.measure(item(labels=None, ground_truth='ab'), generate=False)
     assert result['gold_nll'] == pytest.approx(-math.log(.4*.3)/2)
     assert result['positive_reference_probability'] is True
-    assert [p['gold_token'] for p in result['positions']] == ['a', 'b']
-    assert calls[1]['messages'][-1] == {'role':'assistant', 'content':'a'}
-    assert calls[1]['extra_body']['continue_final_message'] is True
+    assert [p['gold_token'] for p in result['positions']] == ['token_id:10', 'token_id:11']
+    assert [p['gold_token_id'] for p in result['positions']] == [10, 11]
+    assert [call['prompt'] for call in calls] == [[1, 2], [1, 2, 10]]
     assert evaluator.divergence(result, result) == 0
 
 
 def test_qwen_open_uses_raw_empty_think_for_every_position(monkeypatch):
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *a: [10, 11])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *a: ['a', 'b'])
-    prefixes = []
-    def raw(c, model, context, prefix, depth, vocab_size):
-        prefixes.append(prefix)
-        assert depth == 200
-        return {'a': .4, 'b': .3}, .7
-    monkeypatch.setattr(pp, 'raw_teacher_force_step', raw)
-    evaluator = pp.Evaluator(None, 'Qwen/Qwen3-4B', 10)
+    import vllm_server
+    texts = []
+    def tokenize(model, text, add_special_tokens=False):
+        texts.append(text)
+        return [1, 2] if add_special_tokens else [10, 11]
+    monkeypatch.setattr(vllm_server, 'tokenize', tokenize)
+    monkeypatch.setattr(vllm_server, 'tokenize_chat', lambda *a, **k: pytest.fail('chat template'))
+    calls = []
+    def forced(**kw):
+        calls.append(kw)
+        assert kw['logprobs'] == 200
+        return token_id_response(((10, .4), (11, .3)))
+    evaluator = pp.Evaluator(client(None, teacher_forcing=forced), 'Qwen/Qwen3-4B', 10)
     evaluator.measure(item(labels=None, ground_truth='ab'), generate=False)
-    assert prefixes == ['', 'a']
+    assert texts[-1].endswith('<|im_start|>assistant\n<think>\n\n</think>\n\n')
+    assert [call['prompt'] for call in calls] == [[1, 2], [1, 2, 10]]
 
 
 def test_audit_rejects_unsupported_evidence_and_checks_schema():
@@ -115,12 +121,13 @@ def test_failed_optional_steps_keep_measurements():
 
 
 def test_open_answer_at_token_limit_is_judged_and_judge_failure_keeps_nll(monkeypatch):
-    monkeypatch.setattr(pp.vllm_server, 'tokenize', lambda *a: [10])
-    monkeypatch.setattr(pp.vllm_server, 'detokenize', lambda *a: ['a'])
+    serve_token_ids(monkeypatch, gold_ids=(10,))
     def create(**kw):
         result = fake_response('a', [('a', .4)])
         result.choices[0].finish_reason = 'length'
         return result
+    forced = token_id_response(((10, .4),))
+    client = lambda create: stub_client(create, teacher_forcing=lambda **kw: forced)
     open_item = item(labels=None, ground_truth='a')
     judged = pp.Evaluator(client(create), 'toy-1b', 10, judge=lambda g, p: g == p).measure(open_item)
     assert judged['predicted'] == 'a' and judged['correct'] is True

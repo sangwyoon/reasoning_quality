@@ -14,13 +14,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, get_tokenizer, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
+from llm_client import create_client, make_model_tag, extract_think_block, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation, teacher_force_gold
 import controls
 import cot_records
 import measures
 from paraphrase import TokenMasker
 import semantic_edits
-import vllm_server
 
 load_dotenv()
 
@@ -289,38 +288,8 @@ def tf_js(dist_p, mass_p, dist_q, mass_q):
 
 
 def teacher_force(client, messages, answer_text):
-    if not answer_text:
-        return []
-    if PROVIDER == "vllm":
-        tokens = vllm_server.detokenize(MODEL, vllm_server.tokenize(MODEL, answer_text))
-    else:
-        enc = get_tokenizer(MODEL)
-        tokens = [enc.decode([t]) for t in enc.encode(answer_text)]
-    if not tokens:
-        return []
-    results, prefix = [], ""
-    for tok in tokens:
-        msgs = list(messages)
-        extra = {}
-        if prefix:
-            msgs.append({"role": "assistant", "content": prefix})
-            if PROVIDER == "vllm":
-                extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
-        try:
-            if THINKING_MODEL and PROVIDER == "vllm":
-                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS, VOCAB_SIZE)
-            else:
-                resp = client.chat.completions.create(
-                    model=MODEL, messages=msgs, temperature=0,
-                    max_tokens=1, logprobs=True, top_logprobs=TOP_LOGPROBS, **extra)
-                if not (resp.choices[0].logprobs and resp.choices[0].logprobs.content):
-                    raise ValueError("empty logprobs content")
-                d, m = extract_distribution_tf(resp.choices[0].logprobs.content)
-        except Exception as e:
-            raise RuntimeError(f"teacher forcing failed at token {len(results)}: {e}") from e
-        results.append((tok, d, m))
-        prefix += tok
-    return results
+    return teacher_force_gold(client, MODEL, messages, answer_text, TOP_LOGPROBS, VOCAB_SIZE,
+                              THINKING_MODEL)
 
 
 def open_measure(client, prompt, followup, reasoning_text, answer_text):
@@ -373,6 +342,7 @@ def process_item(client, editor, row, cot_rec, output_path, draw=0, editor_model
         record.update({k: None for k in ITEM_METRIC_KEYS})
     if record is not None:
         record["editor_model"] = editor_model
+        record["judge_model"] = JUDGE_MODEL
         _write(output_path, record)
     return record
 
@@ -523,7 +493,8 @@ def run(client, dataset, args):
         mask_ratio=MASK_RATIO, n_probes=1, draw=args.draw, sentence_rate=SENT_RATIO,
         editor_model=args.editor_model, editor_temperature=None, judge_model=JUDGE_MODEL,
         top_logprobs={"mcq": measures.MC_TOP_LOGPROBS, "open_ended": TOP_LOGPROBS},
-        vocab_size=VOCAB_SIZE)
+        vocab_size=VOCAB_SIZE,
+        teacher_forcing=measures.TEACHER_FORCING if dataset in OPEN_DATASETS else None)
     completed = load_completed_ids(out_path)
 
     # Questions that cannot be processed are counted by reason, never skipped silently: a missing,

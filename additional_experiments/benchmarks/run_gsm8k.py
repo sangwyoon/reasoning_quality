@@ -12,9 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 from datasets import load_dataset
 
-from llm_client import create_client, make_model_tag, get_tokenizer, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
+from llm_client import create_client, make_model_tag, thinking_trace, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation, teacher_force_gold
 import measures
-import vllm_server
 from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
 
 load_dotenv()
@@ -92,42 +91,8 @@ def js_div(dist_p, mass_p, dist_q, mass_q):
 
 
 def teacher_force(client, messages, correct_answer):
-    answer_text = correct_answer.strip()
-    if not answer_text:
-        return []
-    if PROVIDER == "vllm":
-        tokens = vllm_server.detokenize(MODEL, vllm_server.tokenize(MODEL, answer_text))
-    else:
-        enc = get_tokenizer(MODEL)
-        tids = enc.encode(answer_text)
-        tokens = [enc.decode([t]) for t in tids]
-    if not tokens:
-        return []
-
-    results = []
-    prefix = ""
-    for tok in tokens:
-        msgs = list(messages)
-        extra = {}
-        if prefix:
-            msgs.append({"role": "assistant", "content": prefix})
-            if PROVIDER == "vllm":
-                extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
-        try:
-            if THINKING_MODEL and PROVIDER == "vllm":
-                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS, VOCAB_SIZE)
-            else:
-                resp = client.chat.completions.create(
-                    model=MODEL, messages=msgs, temperature=0,
-                    max_tokens=1, logprobs=True, top_logprobs=TOP_LOGPROBS, **extra)
-                if not (resp.choices[0].logprobs and resp.choices[0].logprobs.content):
-                    raise ValueError("empty logprobs content")
-                d, m = extract_distribution(resp.choices[0].logprobs.content)
-        except Exception as e:
-            raise RuntimeError(f"teacher forcing failed at token {len(results)}: {e}") from e
-        results.append((tok, d, m))
-        prefix += tok
-    return results
+    return teacher_force_gold(client, MODEL, messages, correct_answer, TOP_LOGPROBS, VOCAB_SIZE,
+                              THINKING_MODEL)
 
 
 def apply_mask10(text, seed_str, probe_id=0):
@@ -551,7 +516,7 @@ def main():
         measures.write_run_config(
             kldiv_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="gsm8k", phase="kldiv", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
-        judge_model=args.judge_model)
+        judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(kldiv_path)
         measures.report_cot_skips([f"gsm_{i}" for i in range(len(data)) if f"gsm_{i}" not in completed], cot_map)
         pending = [(i, r, cot_map[f"gsm_{i}"]) for i, r in enumerate(data)
@@ -585,7 +550,7 @@ def main():
         measures.write_run_config(
             kl_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="gsm8k", phase="kl", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
-        judge_model=args.judge_model)
+        judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(kl_path)
         measures.report_cot_skips([f"gsm_{i}" for i in range(len(data)) if f"gsm_{i}" not in completed], cot_map)
         pending = [(i, r, cot_map[f"gsm_{i}"]) for i, r in enumerate(data)

@@ -23,11 +23,14 @@ to other checkpoints (cross-checkpoint trace experiment).
 Output (``--out``, JSONL) gets one record per item with a ``conditions`` mapping;
 each condition holds ``dist``, ``logp_gold``, ``info`` (choice_mass_observed,
 n_missing, tail_mass, topk_mass, topk_count, first_token) and ``error``.  A failed condition
-has ``error`` set and no numbers; necessity values that depend on it are null.  The record-level ``error``
-is null only when every condition succeeded; resume re-runs only items whose
-record has a non-null error or is missing, and refuses a changed model, items fingerprint, ``--seed``, ``--placeholder`` or ``--top_logprobs``.
-``run_config.json`` is written per output to ``<out>.provenance/``.  The exit status is 1 when any item has
-a failed condition.
+has ``error`` and ``error_kind`` set and no numbers; necessity values that depend on it are null.  The
+record-level ``error`` is null only when every condition succeeded; its ``error_kind`` is final (a
+deterministic rejection) only if every failed condition's is.  Resume re-runs only items that are missing
+or have only retryable errors, and refuses a changed model, provider, vocabulary size, items fingerprint,
+``--seed``, ``--placeholder`` or ``--top_logprobs``.
+``run_config.json`` is written per output to ``<out>.provenance/``.  The exit status is 1 when a retryable
+error record is written, or when final rejections exceed ``--max_final_rejection_rate`` of the items
+processed.
 """
 
 from __future__ import annotations
@@ -91,10 +94,11 @@ def query_condition(client: Any, model: str, messages: List[Dict[str, str]],
             raise ValueError("empty logprobs content")
         dist, predicted, info = measures.extract_choice_probs(content, labels, vocab_size)
         return {"dist": dist, "predicted": predicted, "info": info,
-                "logp_gold": -measures.kl_onehot_choice(dist, gold), "error": None}
+                "logp_gold": -measures.kl_onehot_choice(dist, gold), "error": None, "error_kind": None}
     except Exception as e:  # recorded, never replaced by a value
         print(f"[ERROR] condition failed: {e}", file=sys.stderr)
-        return {"dist": None, "predicted": None, "info": None, "logp_gold": None, "error": str(e)}
+        return {"dist": None, "predicted": None, "info": None, "logp_gold": None, "error": str(e),
+                "error_kind": measures.error_kind(e)}
 
 
 def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
@@ -106,7 +110,7 @@ def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
     record: Dict[str, Any] = {
         "question_id": qid, "ground_truth": gold, "model": model, "seed": seed,
         "n_trace_tokens": controls.count_tokens(item.get("reasoning") or ""),
-        "conditions": {}, "necessity": {}, "error": None,
+        "conditions": {}, "necessity": {}, "error": None, "error_kind": None,
     }
     if not (item.get("reasoning") or "").strip():
         record["error"] = "empty reasoning"
@@ -130,6 +134,10 @@ def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
     failed = [n for n, c in record["conditions"].items() if c["error"] is not None]
     if failed:
         record["error"] = "failed conditions: " + ", ".join(failed)
+        # Final only if every failed condition is final; one retryable error keeps it retryable.
+        kinds = [record["conditions"][n].get("error_kind") for n in failed]
+        record["error_kind"] = next(
+            (k for k in kinds if k not in measures.FINAL_ERROR_KINDS), kinds[0])
     return record
 
 
@@ -209,7 +217,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     config_path = config_dir / "run_config.json"
     items_sha256 = hashlib.sha256(json.dumps(
         list(items), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
-    settings = {"model": args.model, "items_sha256": items_sha256, "seed": args.seed,
+    settings = {"model": args.model, "provider": args.provider, "vocab_size": vocab_size,
+                "items_sha256": items_sha256, "seed": args.seed,
                 "placeholder": args.placeholder, "top_logprobs": args.top_logprobs}
     has_output = out_path.exists() and out_path.stat().st_size > 0
     if config_path.exists():
@@ -225,13 +234,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             items_sha256=items_sha256, n_items=len(items), seed=args.seed,
             top_logprobs=args.top_logprobs, placeholder=args.placeholder,
             conditions=["trace", *BASELINES], vocab_size=vocab_size)
+    measures.track_output(out_path)  # terminates a truncated last line before anything is appended
     new = run(client, args.model, items, out_path, args.seed, args.top_logprobs,
               args.workers, args.placeholder, vocab_size)
     n_err = sum(1 for r in new if r["error"] is not None)
     print(f"processed {len(new)} items ({n_err} with errors) -> {out_path}")
-    if n_err:
-        print(f"{n_err} item(s) have failed conditions; rerun to retry them", file=sys.stderr)
-        raise SystemExit(1)
+    measures.exit_on_failures([])
 
 
 if __name__ == "__main__":

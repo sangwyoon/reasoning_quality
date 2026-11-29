@@ -13,23 +13,15 @@ for sub in ("additional_experiments/benchmarks", "additional_experiments/semanti
     if str(ROOT / sub) not in sys.path:
         sys.path.insert(0, str(ROOT / sub))
 
-import llm_client
 import run_math_qwen3
 import run_math_test
+from runner_stubs import serve_token_ids
 
 RUNNERS = [run_math_test, run_math_qwen3]
 KL_KEYS = ("kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "kl_oh_dup", "kl_oh_dup_m",
            "js_dup_dupm", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm", "tail_mass")
 ROW = {"problem": "What is 1+1?", "answer": "42"}
 MESSAGES = [{"role": "user", "content": "q"}]
-
-
-class FakeTokenizer:
-    def encode(self, text):
-        return list(range(len(text)))
-
-    def decode(self, ids):
-        return "x"
 
 
 class EmptyLogprobsClient:
@@ -47,10 +39,10 @@ class EmptyLogprobsClient:
 @pytest.fixture(params=RUNNERS, ids=lambda m: m.__name__)
 def runner(request, monkeypatch):
     module = request.param
-    monkeypatch.setattr(module, "PROVIDER", "openai")
+    monkeypatch.setattr(module, "PROVIDER", "vllm")
     monkeypatch.setattr(module, "THINKING_MODEL", False, raising=False)
-    monkeypatch.setattr(llm_client, "get_tokenizer", lambda model: FakeTokenizer())
-    monkeypatch.setattr(module, "get_tokenizer", lambda model: FakeTokenizer(), raising=False)
+    monkeypatch.setattr(module, "VOCAB_SIZE", 1000)
+    serve_token_ids(monkeypatch, gold_ids=(4, 2))
     return module
 
 

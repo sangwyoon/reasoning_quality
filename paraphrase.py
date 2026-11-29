@@ -26,8 +26,11 @@ def split_reasoning_into_steps(reasoning: str):
     """
     text = reasoning.strip()
 
-    # Pattern 1: **Step N** headers
-    step_header_pattern = r'(?=(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*)?Step[ \t]+\d+)'
+    # Pattern 1: **Step N** headers. Without a '#' prefix the number must be followed by a
+    # delimiter (':', '.', ')', '**' or end of line), so prose such as "step 2 above" is not one.
+    step_header_pattern = (
+        r'(?=(?:^|\n)[ \t]*(?:#{1,4}[ \t]*(?:\*\*)?Step[ \t]+\d+'
+        r'|(?:\*\*)?Step[ \t]+\d+(?:\.\d+)*[ \t]*(?:[:)]|\.(?!\d)|\*\*|(?=\r?\n|$))))')
     parts = re.split(step_header_pattern, text, flags=re.IGNORECASE)
     parts = [p.strip() for p in parts if p.strip()]
     if len(parts) >= 2:
