@@ -4,7 +4,6 @@ Open-ended, teacher forcing. Based on run_math_test.py + GPQA thinking model str
 
 import json
 import math
-import re
 import random
 import argparse
 import sys
@@ -15,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, get_tokenizer
-from paraphrase import split_reasoning_into_steps, TokenMasker, remove_one_step
+from llm_client import reasoning_protocol, create_client, make_model_tag, get_tokenizer, thinking_trace, thinking_kwargs, check_reasoning_support, require_prefix_continuation, raw_teacher_force_step
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
 
 import measures
 import vllm_server
@@ -66,35 +65,18 @@ def _extra_body(enable_thinking):
     return None
 
 
-def _extract_think_block(text):
-    m = re.search(r"<think>(.*?)</think>", text, re.DOTALL)
-    return m.group(1).strip() if m else text
-
-
 def extract_boxed_answer(solution):
-    matches = re.findall(r'\\\\boxed\{([^}]+)\}', solution)
-    if not matches:
-        matches = re.findall(r'\\boxed\{([^}]+)\}', solution)
-    return matches[-1] if matches else ""
+    return measures.extract_boxed_answer(solution)
 
 
 def extract_distribution(logprobs_content):
     if not logprobs_content:
-        raise ValueError("empty logprobs")
-    dist = {}
-    mass = 0.0
-    for top_lp in logprobs_content[0].top_logprobs:
-        p = math.exp(top_lp.logprob)
-        dist[top_lp.token] = p
-        mass += p
-    return dist, mass
+        raise ValueError("empty logprobs content")
+    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE)
 
 
 def kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def js_div(dist_p, mass_p, dist_q, mass_q):
@@ -135,20 +117,8 @@ def teacher_force(client, messages, correct_answer):
     for tok in tokens:
         try:
             if THINKING_MODEL and PROVIDER == "vllm":
-                raw = _build_raw_prompt(messages, assistant_prefix=prefix)
-                resp = client.completions.create(
-                    model=MODEL, prompt=raw, temperature=0,
-                    max_tokens=1, logprobs=TOP_LOGPROBS)
-                if resp.choices[0].logprobs and resp.choices[0].logprobs.top_logprobs:
-                    d = {}
-                    mass = 0.0
-                    for t_str, lp in resp.choices[0].logprobs.top_logprobs[0].items():
-                        p = math.exp(lp)
-                        d[t_str] = p
-                        mass += p
-                    d_out, m_out = d, mass
-                else:
-                    raise ValueError("empty logprobs")
+                d_out, m_out = raw_teacher_force_step(client,MODEL,messages,prefix,
+                                                     TOP_LOGPROBS,VOCAB_SIZE)
             else:
                 msgs = list(messages)
                 extra = {}
@@ -184,17 +154,6 @@ def apply_mask10(text, seed_str, probe_id=0):
     return masked
 
 
-def duplicate_step(reasoning, seed_str):
-    _, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
-        return reasoning, -1
-    rng = random.Random(seed_str)
-    idx = rng.randint(0, len(steps) - 1)
-    new_steps = list(steps)
-    new_steps.insert(idx + 1, steps[idx])
-    return "\n\n".join(new_steps), idx
-
-
 def load_completed_ids(output_path):
     completed = set()
     if output_path.exists():
@@ -212,7 +171,7 @@ def load_completed_ids(output_path):
 # ---- Phase 1: CoT ----
 
 def process_cot(client, row, idx, output_path):
-    question_id = f"math_{idx}"
+    question_id = f"math_t_{idx}"
     problem = row["problem"]
     correct_answer = row.get("answer", extract_boxed_answer(row.get("solution", "")))
 
@@ -227,7 +186,7 @@ def process_cot(client, row, idx, output_path):
             model=MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0, max_tokens=8192, **kwargs1)
         raw = resp1.choices[0].message.content
-        reasoning = _extract_think_block(raw) if THINKING_MODEL else raw
+        reasoning = thinking_trace(resp1.choices[0]) if THINKING_MODEL else raw
 
         resp2 = client.chat.completions.create(
             model=MODEL, messages=[
@@ -237,7 +196,8 @@ def process_cot(client, row, idx, output_path):
             ], temperature=0, max_tokens=100, logprobs=True, top_logprobs=TOP_LOGPROBS,
             **({} if not _extra_body(False) else {"extra_body": _extra_body(False)}))
         generated_answer = resp2.choices[0].message.content.strip() if resp2.choices[0].message.content else ""
-        generated_prob = compute_avg_token_prob(resp2.choices[0].logprobs.content)
+        generated_prob = (compute_avg_token_prob(resp2.choices[0].logprobs.content)
+                          if generated_answer else None)
 
         tf_results = teacher_force(client, [
             {"role": "user", "content": prompt},
@@ -266,7 +226,9 @@ def process_cot(client, row, idx, output_path):
         is_correct_method = None
 
     record = {
-        "question_id": question_id, "type": row.get("type", ""), "level": row.get("level", ""),
+        "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(COT_TEMPLATE.format(problem=problem)),
+        "type": row.get("type", ""), "level": row.get("level", ""),
         "ground_truth": correct_answer, "generated_answer": generated_answer,
         "is_correct": is_correct, "is_correct_method": is_correct_method, "error": error, "generated_prob": generated_prob,
         "correct_prob": correct_prob, "correct_tail_mass": correct_tail_mass, "reasoning": reasoning,
@@ -280,10 +242,13 @@ def process_cot(client, row, idx, output_path):
 # ---- Phase 2: Direct ----
 
 def process_direct(client, row, idx, output_path):
-    question_id = f"math_{idx}"
+    question_id = f"math_t_{idx}"
     correct_answer = row.get("answer", extract_boxed_answer(row.get("solution", "")))
 
     error = None
+    generated_answer = ""
+    is_correct = None
+    correct_tail_mass = None
     try:
         prompt = DIRECT_TEMPLATE.format(problem=row["problem"])
         tf_results = teacher_force(client, [
@@ -292,12 +257,29 @@ def process_direct(client, row, idx, output_path):
         if not tf_results:
             raise ValueError("no teacher-forcing tokens (empty gold answer?)")
         kl_direct = sum(kl_onehot(t, d, m) for t, d, m in tf_results) / len(tf_results)
+        correct_tail_mass = measures.mean_tail_mass(tf_results)
+        response = client.chat.completions.create(
+            model=MODEL, messages=[{"role": "user", "content": prompt}],
+            temperature=0, max_tokens=100,
+            **thinking_kwargs(THINKING_MODEL, False))
+        choice = response.choices[0]
+        generated_answer = (choice.message.content or "").strip()
+        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = str(e)
         kl_direct = None
+        is_correct = None
+        correct_tail_mass = None
 
-    record = {"question_id": question_id, "kl_oh_direct": kl_direct, "error": error}
+    record = {
+        "question_id": question_id, "ground_truth": correct_answer,
+        "kl_oh_direct": kl_direct, "correct_tail_mass": correct_tail_mass,
+        "generated_answer": generated_answer, "predicted": generated_answer,
+        "is_correct": is_correct, "correct": is_correct,
+        "is_correct_method": ("judge" if JUDGE else "exact_numeric") if is_correct is not None else None,
+        "error": error,
+    }
     with write_lock:
         with open(output_path, "a") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -322,7 +304,7 @@ KL_METRIC_KEYS = ("is_cot_correct", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "
 # ---- Phase 3: KL/JS ----
 
 def process_kl(client, row, idx, output_path, cot_rec):
-    question_id = f"math_{idx}"
+    question_id = f"math_t_{idx}"
     correct_answer = row.get("answer", extract_boxed_answer(row.get("solution", "")))
     if not correct_answer.strip():
         return write_error_record(output_path, question_id, correct_answer,
@@ -338,9 +320,11 @@ def process_kl(client, row, idx, output_path, cot_rec):
     dup_orig, _ = duplicate_step(reasoning, seed_base)
     sm_orig, _ = remove_one_step(reasoning, seed_base)
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
-    dup_m = apply_mask10(dup_orig, f"m10_{seed_base}_dup")
 
-    conditions = {"cot": cot_orig, "cot_m": cot_m, "dup": dup_orig, "dup_m": dup_m}
+    conditions = {"cot": cot_orig, "cot_m": cot_m}
+    if dup_orig is not None:
+        conditions["dup"] = dup_orig
+        conditions["dup_m"] = apply_mask10(dup_orig, f"m10_{seed_base}_dup")
     if sm_orig is not None:
         conditions["sm"] = sm_orig
         conditions["sm_m"] = apply_mask10(sm_orig, f"m10_{seed_base}_sm")
@@ -355,14 +339,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
     except Exception as e:
         return write_error_record(output_path, question_id, correct_answer, e, KL_METRIC_KEYS)
 
-    min_tokens = min((len(r) for r in tf.values() if r), default=0)
-    if min_tokens == 0:
+    if not tf or any(not r for r in tf.values()):
         return write_error_record(output_path, question_id, correct_answer,
                                   ValueError("no teacher-forcing tokens"), KL_METRIC_KEYS)
 
     def compute(o, m):
         kl_o, kl_m, js_vals = [], [], []
-        nt = min(len(tf[o]), len(tf[m]))
+        if [row[0] for row in tf[o]] != [row[0] for row in tf[m]]:
+            raise ValueError("teacher-forced gold prefixes do not match")
+        nt = len(tf[o])
         for i in range(nt):
             tok, od, om = tf[o][i]
             _, md, mm = tf[m][i]
@@ -372,14 +357,21 @@ def process_kl(client, row, idx, output_path, cot_rec):
         avg = lambda l: sum(l)/len(l) if l else 0
         return avg(kl_o), avg(kl_m), avg(js_vals)
 
-    kl_c, kl_cm, js_c = compute("cot", "cot_m")
-    kl_d, kl_dm, js_d = compute("dup", "dup_m")
-    if "sm" in tf:
-        kl_s, kl_sm, js_s = compute("sm", "sm_m")
-    else:
-        kl_s = kl_sm = js_s = None
-    tail_masses = {name: sum(measures.tail_mass(m) for _, _, m in res) / len(res)
-                   for name, res in tf.items() if res}
+    try:
+        kl_c, kl_cm, js_c = compute("cot", "cot_m")
+        if "dup" in tf:
+            kl_d, kl_dm, js_d = compute("dup", "dup_m")
+        else:
+            kl_d = kl_dm = js_d = None
+        if "sm" in tf:
+            kl_s, kl_sm, js_s = compute("sm", "sm_m")
+        else:
+            kl_s = kl_sm = js_s = None
+        tail_masses = {name: sum(measures.tail_mass(m) for _, _, m in res) / len(res)
+                       for name, res in tf.items() if res}
+
+    except Exception as e:
+        return write_error_record(output_path, question_id, correct_answer, e, KL_METRIC_KEYS)
 
     record = {
         "question_id": question_id, "ground_truth": correct_answer,
@@ -420,6 +412,8 @@ def main():
     THINKING_MODEL = args.thinking_model
     TOP_LOGPROBS = args.top_logprobs
     VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
+    require_prefix_continuation(PROVIDER)
 
     model_tag = make_model_tag(MODEL)
     client = create_client(PROVIDER)
@@ -429,15 +423,16 @@ def main():
     print(f"Loaded {len(data)} MATH questions from {DATA_PATH} (thinking_model={THINKING_MODEL})")
 
     if args.phase in ("cot", "all"):
-        d = Path("results") / f"exp1_cot_math_{model_tag}"
+        d = Path("results") / f"exp1_cot_math_t_{model_tag}"
         d.mkdir(parents=True, exist_ok=True)
-        p = d / "math.jsonl"
+        p = d / "math_test.jsonl"
         measures.write_run_config(
-            p, model=MODEL, dataset="math", phase="cot", seed=SEED,
+            p,
+            reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="math_test", phase="cot", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
             judge_model=args.judge_model)
         done = load_completed_ids(p)
-        pending = [(i, r) for i, r in enumerate(data) if f"math_{i}" not in done]
+        pending = [(i, r) for i, r in enumerate(data) if f"math_t_{i}" not in done]
         print(f"Phase 1: CoT (pending: {len(pending)}/{len(data)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -446,15 +441,16 @@ def main():
                     pass
 
     if args.phase in ("direct", "all"):
-        d = Path("results") / f"kl_direct_math_{model_tag}"
+        d = Path("results") / f"kl_direct_math_t_{model_tag}"
         d.mkdir(parents=True, exist_ok=True)
         p = d / "kl_direct.jsonl"
         measures.write_run_config(
-            p, model=MODEL, dataset="math", phase="direct", seed=SEED,
+            p,
+            reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="math_test", phase="direct", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
             judge_model=args.judge_model)
         done = load_completed_ids(p)
-        pending = [(i, r) for i, r in enumerate(data) if f"math_{i}" not in done]
+        pending = [(i, r) for i, r in enumerate(data) if f"math_t_{i}" not in done]
         print(f"Phase 2: Direct KL (pending: {len(pending)}/{len(data)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -463,7 +459,7 @@ def main():
                     pass
 
     if args.phase in ("kl", "all"):
-        cot_path = Path("results") / f"exp1_cot_math_{model_tag}" / "math.jsonl"
+        cot_path = Path("results") / f"exp1_cot_math_t_{model_tag}" / "math_test.jsonl"
         if not cot_path.exists():
             print("CoT results not found.")
             return
@@ -473,16 +469,18 @@ def main():
                 r = json.loads(line)
                 cot_map[r["question_id"]] = r
 
-        d = Path("results") / f"kl_mask10_math_{model_tag}"
+        d = Path("results") / f"kl_mask10_math_t_{model_tag}"
         d.mkdir(parents=True, exist_ok=True)
         p = d / "kl_mask10.jsonl"
+        measures.check_mask_ratio(p.parent, MASK_RATIO)
         measures.write_run_config(
-            p, model=MODEL, dataset="math", phase="kl", seed=SEED,
+            p,
+            reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="math_test", phase="kl", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
             judge_model=args.judge_model)
         done = load_completed_ids(p)
-        pending = [(i, r, cot_map[f"math_{i}"]) for i, r in enumerate(data)
-                    if f"math_{i}" not in done and f"math_{i}" in cot_map]
+        pending = [(i, r, cot_map[f"math_t_{i}"]) for i, r in enumerate(data)
+                    if f"math_t_{i}" not in done and f"math_t_{i}" in cot_map]
         print(f"Phase 3: KL/JS (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:

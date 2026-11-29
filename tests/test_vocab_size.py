@@ -81,7 +81,7 @@ def _run_to_config(monkeypatch, tmp_path, name, argv):
     for attr in ("MODEL", "PROVIDER", "VOCAB_SIZE", "JUDGE", "OUTDIR"):
         if hasattr(module, attr):
             monkeypatch.setattr(module, attr, getattr(module, attr))
-    monkeypatch.setattr(sys, "argv", [name, "--provider", "litellm"] + argv)
+    monkeypatch.setattr(sys, "argv", [name, "--provider", "vllm"] + argv)
     with pytest.raises(_Stop):
         module.main()
     return seen

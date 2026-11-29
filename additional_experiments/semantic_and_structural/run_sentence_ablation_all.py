@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, get_tokenizer, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS
+from llm_client import create_client, make_model_tag, get_tokenizer, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
 import controls
 import measures
 from paraphrase import TokenMasker
@@ -29,7 +29,7 @@ MAX_WORKERS = 8
 SEED = 42
 SENT_RATIO = semantic_edits.DEFAULT_RATE
 DEFAULT_EDITOR_MODEL = "claude-opus-4-7"
-EDITOR_MAX_TOKENS = 256
+EDITOR_MAX_TOKENS = 4096
 JUDGE_MODEL = measures.DEFAULT_JUDGE_MODEL
 JUDGE = measures.openai_judge(JUDGE_MODEL)
 UNK = TokenMasker.UNK
@@ -97,7 +97,7 @@ def load_gpqa():
         rows.append({
             "question_id": f"gpqa_{i}", "mode": "mcq", "letters": "ABCD",
             "prompt": _mcq_prompt(header, r["Question"], "ABCD", choices),
-            "followup": FOLLOWUP_ABCD,
+            "followup": FOLLOWUP_ABCD, "ground_truth": "ABCD"[choices.index(correct)],
         })
     return rows
 
@@ -112,7 +112,7 @@ def load_mmlu():
             rows.append({
                 "question_id": f"mmlu_{i}", "mode": "mcq", "letters": "ABCD",
                 "prompt": _mcq_prompt(header, r["question"], "ABCD", r["choices"]),
-                "followup": FOLLOWUP_ABCD,
+                "followup": FOLLOWUP_ABCD, "ground_truth": "ABCD"[r["answer"]],
             })
     return rows
 
@@ -130,7 +130,7 @@ def load_agie():
             rows.append({
                 "question_id": r["question_id"], "mode": "mcq", "letters": letters,
                 "prompt": _mcq_prompt(header, r["question"], letters, r["choices"]),
-                "followup": followup,
+                "followup": followup, "ground_truth": letters[r["answer"]],
             })
     return rows
 
@@ -173,10 +173,7 @@ def load_math_t():
     with open("data/math_test.jsonl") as f:
         for i, line in enumerate(f):
             r = json.loads(line)
-            matches = re.findall(r'\\\\boxed\{([^}]+)\}', r["solution"])
-            if not matches:
-                matches = re.findall(r'\\boxed\{([^}]+)\}', r["solution"])
-            ans = matches[-1] if matches else ""
+            ans = r.get("answer", measures.extract_boxed_answer(r.get("solution", "")))
             rows.append({
                 "question_id": f"math_t_{i}", "mode": "open",
                 "prompt": MATH_COT_TEMPLATE.format(problem=r["problem"]),
@@ -218,7 +215,7 @@ def item_seed(question_id):
 def make_editor(model):
     """Sentence editor on an Anthropic client, independent of the evaluated model.
 
-    No temperature is sent: the editor model does not accept sampling parameters.
+    No temperature is sent (the editor model does not accept one); a refusal or cut-off raises.
     """
     from anthropic import Anthropic
     return semantic_edits.make_anthropic_editor(Anthropic(), model, max_tokens=EDITOR_MAX_TOKENS)
@@ -250,7 +247,7 @@ def extract_choice_dist(logprobs_content, letters):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, letters)
+    return measures.extract_choice_probs(logprobs_content, letters, VOCAB_SIZE)
 
 
 def mcq_kl_onehot(gt, dist):
@@ -278,19 +275,11 @@ def mcq_answer_dist(client, prompt, reasoning_text, followup, letters):
 def extract_distribution_tf(logprobs_content):
     if not logprobs_content:
         raise ValueError("empty logprobs content")
-    dist, mass = {}, 0.0
-    for top_lp in logprobs_content[0].top_logprobs:
-        p = math.exp(top_lp.logprob)
-        dist[top_lp.token] = p
-        mass += p
-    return dist, mass
+    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE)
 
 
 def tf_kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def tf_js(dist_p, mass_p, dist_q, mass_q):
@@ -318,7 +307,7 @@ def teacher_force(client, messages, answer_text):
                 extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
         try:
             if THINKING_MODEL and PROVIDER == "vllm":
-                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS)
+                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS, VOCAB_SIZE)
             else:
                 resp = client.chat.completions.create(
                     model=MODEL, messages=msgs, temperature=0,
@@ -361,10 +350,7 @@ def generate_answer(client, row, reasoning_text):
             {"role": "assistant", "content": reasoning_text},
             {"role": "user", "content": row["followup"]},
         ], temperature=0, max_tokens=row["gen_max_tokens"])
-    answer = (resp.choices[0].message.content or "").strip()
-    if not answer:
-        raise ValueError("empty answer from the evaluated model")
-    return answer
+    return (resp.choices[0].message.content or "").strip()
 
 
 def _write(output_path, record):
@@ -403,6 +389,9 @@ def _mcq_metrics(client, row, ground_truth, texts):
         metrics[f"is_correct_{name}"] = predicted == ground_truth
         metrics[f"top_probs_{name}"] = dist
         metrics[f"choice_mass_observed_{name}"] = info["choice_mass_observed"]
+        metrics[f"tail_mass_{name}"] = info["tail_mass"]
+        metrics[f"topk_mass_{name}"] = info["topk_mass"]
+        metrics[f"topk_count_{name}"] = info["topk_count"]
         metrics[f"n_choices_missing_{name}"] = info["n_missing"]
     return metrics
 
@@ -449,6 +438,7 @@ def _compute_item(client, editor, row, cot_rec, draw):
         "n_sentences": built["n_sentences"],
         "n_sent_perturbed": len(built["indices"]),
         "sel_indices": built["indices"],
+        "sentence_pairs": built["sentence_pairs"],
         "n_trace_tokens": controls.count_tokens(reasoning),
         **compute(client, row, ground_truth, texts),
         "error": None,
@@ -467,7 +457,8 @@ def add_arguments(parser):
     parser.add_argument("--provider", type=str, choices=["openai", "litellm", "vllm"], default="vllm")
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--editor_model", type=str, default=DEFAULT_EDITOR_MODEL,
-                        help="OpenAI model that paraphrases and inverts sentences")
+                        help="Anthropic model that paraphrases and inverts sentences")
+    parser.add_argument("--vocab_size", type=int, default=None)
     parser.add_argument("--draw", type=int, default=0,
                         help="index of the random sentence selection (separate output per draw)")
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
@@ -475,7 +466,7 @@ def add_arguments(parser):
 
 
 def configure(args):
-    global MODEL, PROVIDER, MAX_WORKERS, TOP_LOGPROBS, THINKING_MODEL
+    global MODEL, PROVIDER, MAX_WORKERS, TOP_LOGPROBS, THINKING_MODEL, VOCAB_SIZE
     THINKING_MODEL = args.thinking_model
     measures.MC_TOP_LOGPROBS = TOP_LOGPROBS = args.top_logprobs
     if args.model:
@@ -483,10 +474,14 @@ def configure(args):
     PROVIDER = args.provider
     if args.workers:
         MAX_WORKERS = args.workers
+    VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
 
 
 def run(client, dataset, args):
     """Run one dataset's pending items for ``args.draw`` and print the summary."""
+    if dataset in OPEN_DATASETS:
+        require_prefix_continuation(PROVIDER)
     cfg = DATASETS[dataset]
     model_tag = make_model_tag(MODEL)
 
@@ -508,7 +503,7 @@ def run(client, dataset, args):
     out_path = out_dir / "abl_sent.jsonl"
     measures.write_run_config(
         out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset=dataset, phase="sentence_ablation", seed=SEED,
-        mask_ratio=None, n_probes=1, draw=args.draw, sentence_rate=SENT_RATIO,
+        mask_ratio=MASK_RATIO, n_probes=1, draw=args.draw, sentence_rate=SENT_RATIO,
         editor_model=args.editor_model, judge_model=JUDGE_MODEL,
         top_logprobs={"mcq": measures.MC_TOP_LOGPROBS, "open_ended": TOP_LOGPROBS},
         vocab_size=VOCAB_SIZE)
@@ -516,6 +511,10 @@ def run(client, dataset, args):
 
     pending = [(row_map[q], cot_map[q]) for q in cot_map
                if q not in completed and q in row_map]
+    for row, cot in pending:
+        measures.check_pairing(
+            cot, row["question_id"], row["prompt"],
+            row.get("ground_truth", row.get("answer_text")), require_prompt=dataset == "mmlupro")
     print(f"AblSent[{dataset}] model={MODEL} vocab={VOCAB_SIZE} draw={args.draw} "
           f"pending: {len(pending)}/{len(cot_map)}")
     if pending:
@@ -562,18 +561,15 @@ def print_summary(dataset, out_path):
 
 
 def main():
-    global VOCAB_SIZE, JUDGE, JUDGE_MODEL
+    global JUDGE, JUDGE_MODEL
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, required=True, choices=list(DATASETS.keys()))
-    parser.add_argument("--vocab_size", type=int, default=None)
     add_arguments(parser)
     measures.add_judge_argument(parser)
     args = parser.parse_args()
     configure(args)
     JUDGE_MODEL = args.judge_model
     JUDGE = measures.openai_judge(JUDGE_MODEL)
-    if args.dataset in OPEN_DATASETS:
-        VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
     run(create_client(PROVIDER), args.dataset, args)
 
 

@@ -94,12 +94,8 @@ def teacher_force_correct_prob(client, model, messages_before_answer, correct_an
 
             if not (resp.choices[0].logprobs and resp.choices[0].logprobs.content):
                 raise ValueError("empty logprobs content")
-            dist = {}
-            mass = 0.0
-            for top_lp in resp.choices[0].logprobs.content[0].top_logprobs:
-                p = math.exp(top_lp.logprob)
-                dist[top_lp.token] = p
-                mass += p
+            dist, mass = measures.topk_distribution(
+                resp.choices[0].logprobs.content[0].top_logprobs, VOCAB_SIZE)
             token_probs.append(measures.completed_token_prob(dist, mass, target_token, VOCAB_SIZE))
 
         except Exception as e:
@@ -183,6 +179,7 @@ def process_cot(client, row, idx, output_path):
 
     record = {
         "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(COT_TEMPLATE.format(problem=problem)),
         "domain": row.get("domain", []),
         "difficulty": row.get("difficulty", 0),
         "ground_truth": correct_answer,
@@ -364,4 +361,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "run_omnimath.py (probability of the generated answer)",
+        "use run_omnimath_kl.py")
     main()

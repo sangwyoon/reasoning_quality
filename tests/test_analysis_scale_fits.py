@@ -78,3 +78,30 @@ def test_cli(tmp_path):
     assert sf.main(["--input", str(src), "--out", str(out), "--n-boot", "20"]) == 0
     assert json.loads((out / "scale_fits.json").read_text())["fits"]
     assert "Quadratic fits" in (out / "scale_fits.md").read_text()
+
+
+def test_fits_use_means_rounded_as_in_the_table():
+    means = _means()
+    noisy = means.assign(mean=means["mean"] + np.linspace(-0.004, 0.004, len(means)))
+    rounded = noisy.assign(mean=[round(v, 2) for v in noisy["mean"]])
+    assert sf.fits_from_means(noisy) == sf.fits_from_means(rounded)
+
+
+def test_subtask_cells_use_raw_item_values_with_at_least_five_observations():
+    rows = []
+    for sub, n in (("full", 5), ("short", 4)):
+        for sc in SCALES:
+            rows += [dict(family="fam", scale_b=sc, benchmark="b0", subtask=sub,
+                          question_id=f"{sub}{i}", necessity=10.0 * sc + i,
+                          robustness=-0.001 * sc) for i in range(n)]
+    df = pd.DataFrame(rows)
+    keys, scales, mat = sf._subtask_matrix(df, "necessity")
+    assert keys.tolist() == ["b0/full"]
+    assert mat[0].tolist() == [10.0 * sc + 2.0 for sc in scales]
+    boot = sf.subtask_bootstrap(df, 5, seed=0)
+    assert [b["n_subtasks"] for b in boot] == [1, 1]
+
+
+def test_bootstrap_without_any_valid_cell():
+    boot = sf.subtask_bootstrap(make_records(n_q=4, n_sub=4), 5, seed=0)
+    assert all(b["n_valid"] == 0 and b["frac_expected_curvature"] is None for b in boot)

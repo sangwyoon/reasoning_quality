@@ -185,20 +185,8 @@ def process_paraphrase(client, model, row, idx, output_path,
         if paraphrase_mode == "mask":
             rng = random.Random(f"{seed}_{question_id}_mask_p0")
             masker = TokenMasker(mask_ratio=mask_ratio, rng=rng)
-
-            mask_info = {}
-            new_steps = []
-            total_masked = 0
-            total_tokens = 0
-            for si, step in enumerate(steps):
-                masked_text, num_masked, num_total = masker.mask(step)
-                new_steps.append(masked_text)
-                total_masked += num_masked
-                total_tokens += num_total
-                if num_masked > 0:
-                    mask_info[str(si)] = f"{num_masked}/{num_total} tokens masked"
-
-            paraphrased_reasoning = "\n\n".join(new_steps)
+            paraphrased_reasoning, num_masked, num_total = masker.mask(original_reasoning)
+            mask_info = {"trace": f"{num_masked}/{num_total} tokens masked"}
             selected_indices = list(range(len(steps)))
             transformations = mask_info
         else:
@@ -351,6 +339,8 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
         output_dir = Path("results") / f"exp3_paraphrase_n{num_paraphrase}_omnimath_{mtag}"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "omnimath.jsonl"
+    if paraphrase_mode == "mask":
+        measures.check_mask_ratio(output_dir, mask_ratio)
     measures.write_run_config(
         output_path, model=model, dataset="omnimath", phase=mode_label, seed=seed,
         mask_ratio=mask_ratio if paraphrase_mode == "mask" else None, n_probes=1,
@@ -482,4 +472,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Open-ended scoring by generated-answer probability",
+        "use the kl phase of the open-ended runners or run_sentence_ablation_all.py")
     main()

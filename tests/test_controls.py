@@ -113,7 +113,7 @@ def test_runner_end_to_end_with_failure_and_resume(tmp_path):
         return fail_state["on"] and msgs[0]["content"].startswith("Q1?") and len(msgs) == 1
 
     client = FakeClient(fail_if)
-    recs = R.run(client, "m", items, out, seed=7, workers=2)
+    recs = R.run(client, "m", items, out, seed=7, workers=2, vocab_size=1000)
     assert len(recs) == 3
     by = {r["question_id"]: r for r in recs}
     assert by["q0"]["error"] is None and by["q2"]["error"] is None
@@ -121,7 +121,8 @@ def test_runner_end_to_end_with_failure_and_resume(tmp_path):
     for k in ("matched_template", "filler", "shuffled", "direct"):
         assert by["q0"]["necessity"][f"necessity_vs_{k}"] == pytest.approx(math.log(0.7 / 0.4), abs=1e-6)
     c = by["q0"]["conditions"]["trace"]
-    assert set(c["info"]) == {"choice_mass_observed", "n_missing", "tail_mass", "first_token"}
+    assert set(c["info"]) == {"choice_mass_observed", "n_missing", "tail_mass", "topk_mass",
+                              "topk_count", "first_token"}
     # injected failure: only the direct condition for q1, no fabricated numbers
     assert by["q1"]["error"] is not None
     d = by["q1"]["conditions"]["direct"]
@@ -132,19 +133,19 @@ def test_runner_end_to_end_with_failure_and_resume(tmp_path):
     # resume: only the errored item is re-run
     fail_state["on"] = False
     client2 = FakeClient()
-    recs2 = R.run(client2, "m", items, out, seed=7, workers=1)
+    recs2 = R.run(client2, "m", items, out, seed=7, workers=1, vocab_size=1000)
     assert [r["question_id"] for r in recs2] == ["q1"]
     assert recs2[0]["error"] is None
     assert len(client2.calls) == 5
     assert R.load_completed_ids(out) == {"q0", "q1", "q2"}
     # nothing pending now
-    assert R.run(FakeClient(), "m", items, out) == []
+    assert R.run(FakeClient(), "m", items, out, vocab_size=1000) == []
 
 
 def test_empty_reasoning_is_an_error_record(tmp_path):
     out = tmp_path / "o.jsonl"
     recs = R.run(FakeClient(), "m", [{"question_id": "e", "prompt": "p", "reasoning": " ",
-                                      "ground_truth": "A"}], out)
+                                      "ground_truth": "A"}], out, vocab_size=1000)
     assert recs[0]["error"] == "empty reasoning" and recs[0]["conditions"] == {}
 
 
@@ -155,7 +156,7 @@ def test_main_writes_run_config(tmp_path, monkeypatch):
     monkeypatch.setattr(llm_client, "create_client", lambda provider: FakeClient())
     out = tmp_path / "res" / "out.jsonl"
     R.main(["--items", str(items_path), "--model", "m", "--provider", "vllm",
-            "--out", str(out), "--workers", "1"])
+            "--out", str(out), "--workers", "1", "--vocab_size", "1000"])
     cfg = json.loads((tmp_path / "res" / "run_config.json").read_text())
     assert cfg["model"] == "m" and cfg["top_logprobs"] == R.measures.MC_TOP_LOGPROBS
     assert len(out.read_text().strip().splitlines()) == 3

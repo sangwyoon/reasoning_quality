@@ -16,23 +16,25 @@ def _content(tokens, first):
 
 
 def test_predicted_is_argmax_over_labels():
-    _, predicted, info = measures.extract_choice_probs(_content(TOKENS, "**"), LABELS)
+    _, predicted, info = measures.extract_choice_probs(_content(TOKENS, "**"), LABELS, 1000)
     assert predicted == "B"
     assert info["first_token"] == "**"
 
 
-def test_filled_label_is_never_predicted():
+def test_prediction_uses_completed_distribution_including_filled_labels():
     content = _content((("x", 0.5), ("C", 1e-14), ("y", 1e-16)), "x")
-    assert measures.extract_choice_probs(content, LABELS)[1] == "C"
+    dist, predicted, _ = measures.extract_choice_probs(content, LABELS, 1000)
+    assert predicted == max(LABELS, key=dist.__getitem__) == "A"
 
 
 def test_no_valid_label_still_raises():
     with pytest.raises(ValueError):
-        measures.extract_choice_probs(_content((("**", 0.9),), "**"), LABELS)
+        measures.extract_choice_probs(_content((("**", 0.9),), "**"), LABELS, 1000)
 
 
-def test_runner_record_has_label_and_raw_token(tmp_path):
+def test_runner_record_has_label_and_raw_token(tmp_path, monkeypatch):
     import run_mmlu_full as R
+    monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
     row = {"subject": "x", "question": "q", "choices": list("abcd"), "answer": 1}
     rec = R.process_direct(client(lambda **kw: response("**", TOKENS, "**")), row, 0,
                            tmp_path / "out.jsonl")

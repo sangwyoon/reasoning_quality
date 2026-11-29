@@ -44,6 +44,14 @@ def _run_main(monkeypatch, module, argv):
                  "run_paraphrase_experiment", "run_experiment"):
         if hasattr(module, name):
             monkeypatch.setattr(module, name, _stop)
+    for target in (module, getattr(module, "ablation", None)):
+        for name in ("MODEL", "PROVIDER", "VOCAB_SIZE"):
+            if target is not None and hasattr(target, name):
+                monkeypatch.setattr(target, name, getattr(target, name))
+    if module.__name__ in ("run_paraphrase", "run_paraphrase_gpqa"):
+        argv = argv + ["--mode", "mask"]
+    if module.__name__ in ("run_kl_mask10_gpqa", "run_mmlu_qwen3", "run_math_qwen3"):
+        argv = argv + ["--thinking-model"]
     monkeypatch.setattr(sys, "argv", [module.__name__] + argv)
     with pytest.raises(_Stop):
         module.main()
@@ -58,7 +66,7 @@ def test_mc_runner_sets_measures_constant(monkeypatch, name):
     module = importlib.import_module(name)
     monkeypatch.setattr(measures, "MC_TOP_LOGPROBS", measures.MC_TOP_LOGPROBS)
     extra = ["--dataset", "gpqa"] if name == "run_sentence_ablation_all" else []
-    _run_main(monkeypatch, module, ["--top_logprobs", "37"] + extra)
+    _run_main(monkeypatch, module, ["--top_logprobs", "37", "--vocab_size", "1000"] + extra)
     assert measures.MC_TOP_LOGPROBS == 37
 
 
@@ -67,7 +75,7 @@ def test_mc_runner_default_equals_constant(monkeypatch, name):
     module = importlib.import_module(name)
     monkeypatch.setattr(measures, "MC_TOP_LOGPROBS", 200)
     extra = ["--dataset", "gpqa"] if name == "run_sentence_ablation_all" else []
-    _run_main(monkeypatch, module, extra)
+    _run_main(monkeypatch, module, ["--vocab_size", "1000"] + extra)
     assert measures.MC_TOP_LOGPROBS == 200
 
 

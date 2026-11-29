@@ -192,18 +192,19 @@ def select_sentences(
 
 _PREAMBLE = re.compile(
     r"(?is)^\s*(?:sure|certainly|okay|ok|here(?:'s| is| are)|the (?:paraphrased|inverted|rewritten|revised)|"
-    r"paraphrase[d]?|inverted|revised|rewritten)\b[^\n]*:\s*\n?"
+    r"paraphrase[d]?|inverted|revised|rewritten)\b[^\n]*:[ \t]*\n"
 )
 _QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’", "`": "`"}
 
 
 def clean_response(text: str) -> str:
-    """Strip a leading preamble line ("Here is ...:") and wrapper quotes."""
+    """Strip a separate leading preamble line ("Here is ...:" + newline) and wrapper quotes."""
     out = text.strip()
     stripped = _PREAMBLE.sub("", out, count=1).strip()
     if stripped:
         out = stripped
-    while len(out) >= 2 and _QUOTE_PAIRS.get(out[0]) == out[-1]:
+    while (len(out) >= 2 and _QUOTE_PAIRS.get(out[0]) == out[-1]
+           and out[0] not in out[1:-1] and out[-1] not in out[1:-1]):
         out = out[1:-1].strip()
     return out
 
@@ -310,13 +311,24 @@ def build_draw(
     segments = split_sentences(trace)
     draw_seed = sample_seed(seed, draw)
     indices = select_sentences(len(segments), rate, seed=draw_seed)
+    pairs={i:{'sentence_index':i,'original':segments[i].strip()} for i in indices}
+    versions={}
+    for name,factory in [('paraphrase',paraphrase_edit),('meaning_breaking',meaning_breaking_edit)]:
+        edit=factory(llm)
+        selected=iter(indices)
+        def record_edit(sentence):
+            index=next(selected)
+            replacement=edit(sentence)
+            pairs[index][name]=replacement
+            return replacement
+        versions[name]=apply_edits(trace,indices,record_edit,segments)
     return {
         "seed": draw_seed,
         "n_sentences": len(segments),
         "indices": indices,
         "original": "".join(segments),
-        "paraphrase": apply_edits(trace, indices, paraphrase_edit(llm), segments),
-        "meaning_breaking": apply_edits(trace, indices, meaning_breaking_edit(llm), segments),
+        **versions,
+        "sentence_pairs": [pairs[i] for i in indices],
         "delete": apply_edits(trace, indices, delete_edit, segments),
     }
 
@@ -387,7 +399,8 @@ def make_anthropic_editor(client, model: str, max_tokens: int) -> Callable[[str]
 
     def llm(prompt: str) -> str:
         resp = client.messages.create(
-            model=model, max_tokens=max_tokens, messages=[{"role": "user", "content": prompt}]
+            model=model, max_tokens=max_tokens,
+            messages=[{"role": "user", "content": prompt}]
         )
         if resp.stop_reason != "end_turn":
             raise EditError(f"editor stopped with {resp.stop_reason!r}")

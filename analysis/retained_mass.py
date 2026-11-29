@@ -10,8 +10,16 @@ Input: one row per (item, condition) with columns ``model``, ``benchmark``,
 ``n_choices_missing`` (multiple-choice only) is the number of valid choices
 that did not appear in the observed top-k.
 
-Retained mass is ``choice_mass_observed`` when it is present and
-``1 - tail_mass`` otherwise. Rows with neither are reported as unknown and
+``tail_mass`` is the residual mass, one minus the sum of the returned top-k
+probabilities (averaged over positions for open-ended items). Residual mass is
+reported from ``tail_mass`` only: ``choice_mass_observed`` covers the valid
+labels, not all returned tokens, so it does not give the residual. With a
+``family`` column, each family's least favourable (model, benchmark, condition)
+cell is also reported. Gold-token coverage is not computed.
+
+Retained mass is ``topk_mass`` or ``1 - tail_mass``. Choice-only mass is
+reported separately and never substituted for vocabulary retained mass.
+Rows with neither top-k nor tail mass are reported as unknown and
 are excluded from every statistic (their count is listed).
 
 Outputs ``retained_mass.json`` and ``retained_mass.md``. Groups are
@@ -38,16 +46,16 @@ def load_records(path) -> pd.DataFrame:
     if path.suffix == ".parquet":
         return pd.read_parquet(path)
     if path.suffix == ".csv":
-        return pd.read_csv(path)
+        return pd.read_csv(path, dtype={'question_id': str})
     raise ValueError(f"unsupported input extension: {path.suffix}")
 
 
 def retained_mass(df: pd.DataFrame) -> pd.Series:
     """Per-row retained mass (NaN when neither mass column is available)."""
-    for c in ("choice_mass_observed", "tail_mass"):
+    for c in ("topk_mass", "tail_mass"):
         if c not in df.columns:
             df = df.assign(**{c: np.nan})
-    mc = pd.to_numeric(df["choice_mass_observed"], errors="coerce")
+    mc = pd.to_numeric(df["topk_mass"], errors="coerce")
     tail = pd.to_numeric(df["tail_mass"], errors="coerce")
     return mc.where(mc.notna(), 1.0 - tail).astype(float)
 
@@ -84,12 +92,32 @@ def summarize_group(sub: pd.DataFrame) -> dict:
         res["median"] = float(np.median(vals))
         res["percentiles"] = {str(p): float(np.percentile(vals, p))
                               for p in PERCENTILES}
+    tail = (pd.to_numeric(sub["tail_mass"], errors="coerce").dropna()
+            if "tail_mass" in sub.columns else pd.Series(dtype=float))
+    res["n_residual_known"] = int(len(tail))
+    res["mean_residual_mass"] = float(tail.mean()) if len(tail) else None
     if "n_choices_missing" in sub.columns:
         mc = pd.to_numeric(sub["n_choices_missing"], errors="coerce").dropna()
         res["n_mc_items"] = int(len(mc))
         res["pct_mc_all_choices_observed"] = (
             float(100.0 * (mc == 0).mean()) if len(mc) else None)
     return res
+
+
+def family_extremes(df: pd.DataFrame, cols: Sequence[str]) -> list:
+    """Per family, the least favourable cell value of each measure."""
+    out = []
+    for family, fdf in df.groupby("family"):
+        cells = [summarize_group(sub) for _, sub in fdf.groupby(list(cols), dropna=False)]
+        covered = [c.get("pct_mc_all_choices_observed") for c in cells]
+        residual = [c["mean_residual_mass"] for c in cells]
+        out.append({
+            "family": str(family),
+            "min_pct_mc_all_choices_observed":
+                min((v for v in covered if v is not None), default=None),
+            "max_mean_residual_mass":
+                max((v for v in residual if v is not None), default=None)})
+    return out
 
 
 def build_report(df: pd.DataFrame, threshold: float = DEFAULT_THRESHOLD) -> dict:
@@ -103,6 +131,7 @@ def build_report(df: pd.DataFrame, threshold: float = DEFAULT_THRESHOLD) -> dict
     drops = dropped_counts(df, threshold, cols)
     return {"threshold": float(threshold), "group_cols": cols,
             "groups": groups,
+            "families": family_extremes(df, cols) if "family" in df.columns else [],
             "dropped_at_threshold": json.loads(drops.to_json(orient="records"))}
 
 
@@ -110,14 +139,17 @@ def _fmt(x) -> str:
     return "NA" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.3f}"
 
 
+def _pct(x) -> str:
+    return "NA" if x is None else f"{100 * x:.3f}%"
+
+
 def render_markdown(report: dict) -> str:
     cols = report["group_cols"]
     lines = ["# Retained top-k mass", "",
-             "Retained mass = choice_mass_observed (multiple choice) or "
-             "1 - tail_mass (open-ended).", "",
+             "Retained mass = topk_mass or 1 - tail_mass. Choice-only mass is separate.", "",
              "| " + " | ".join(cols) + " | n | min | p5 | p10 | median | "
-             "% MC all choices observed |",
-             "|" + "---|" * (len(cols) + 6)]
+             "% MC all choices observed | mean residual mass |",
+             "|" + "---|" * (len(cols) + 7)]
     for g in report["groups"]:
         p = g.get("percentiles", {})
         pct = g.get("pct_mc_all_choices_observed")
@@ -125,7 +157,16 @@ def render_markdown(report: dict) -> str:
         lines.append("| " + " | ".join(g[c] for c in cols)
                      + f" | {g['n_known']} | {_fmt(g.get('min'))} | "
                        f"{_fmt(p.get('5'))} | {_fmt(p.get('10'))} | "
-                       f"{_fmt(g.get('median'))} | {pct_s} |")
+                       f"{_fmt(g.get('median'))} | {pct_s} | "
+                       f"{_pct(g['mean_residual_mass'])} |")
+    if report["families"]:
+        lines += ["", "## Each family's least favourable cell", "",
+                  "| family | all MC labels, min % | mean residual mass, max |",
+                  "|---|---|---|"]
+        for f in report["families"]:
+            lines.append(f"| {f['family']} | "
+                         f"{_fmt(f['min_pct_mc_all_choices_observed'])} | "
+                         f"{_pct(f['max_mean_residual_mass'])} |")
     t = report["threshold"]
     lines += ["", f"## Rows dropped at retained mass >= {t}", "",
               "| " + " | ".join(cols) + " | rows | kept | dropped | unknown |",
@@ -154,8 +195,8 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     a = parse_args(argv)
     df = load_records(a.input)
-    if not ({"choice_mass_observed", "tail_mass"} & set(df.columns)):
-        print("need choice_mass_observed and/or tail_mass", file=sys.stderr)
+    if not ({"topk_mass", "tail_mass"} & set(df.columns)):
+        print("need topk_mass and/or tail_mass", file=sys.stderr)
         return 2
     write_outputs(build_report(df, a.threshold), Path(a.out))
     return 0

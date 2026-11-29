@@ -20,6 +20,7 @@ import measures
 load_dotenv()
 
 MODEL = "gpt-4.1-nano"
+VOCAB_SIZE = None
 PROVIDER = "openai"
 PARAPHRASE_MODEL = "gpt-4.1-nano"
 MAX_WORKERS = 32
@@ -85,7 +86,7 @@ def extract_answer_probs(logprobs_content):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS)
+    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS, VOCAB_SIZE)
 
 
 def load_completed_ids(output_path: Path) -> set:
@@ -192,6 +193,9 @@ def process_item(exp_client, para_client, row, idx, output_path,
         "prob_delta": (None if correct_prob is None or orig_prob is None
                        else correct_prob - orig_prob),
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
     }
@@ -229,7 +233,7 @@ def run_experiment(source_type, mask_ratio=None):
     measures.write_run_config(
         output_path, model=MODEL, dataset="gpqa", phase=f"fullpara_{label}", seed=None,
         mask_ratio=mask_ratio if source_type != "cot" else None, n_probes=1,
-        top_logprobs=measures.MC_TOP_LOGPROBS)
+        top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
 
     print(f"Loading source results from: {source_dir}")
     source_map = load_source_results(source_dir)
@@ -282,6 +286,7 @@ def main():
     parser.add_argument("--hf_token", type=str, default=None)
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
+    parser.add_argument("--vocab_size", type=int, default=None)
     args = parser.parse_args()
     measures.MC_TOP_LOGPROBS = args.top_logprobs
 
@@ -295,6 +300,9 @@ def main():
         MAX_WORKERS = args.workers
     global HF_TOKEN
     HF_TOKEN = args.hf_token or os.environ.get("HF_TOKEN", None)
+
+    global VOCAB_SIZE
+    VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
 
     if args.source == "all":
         sources = ["cot"] + [f"mask_{k}" for k in range(10, 100, 10)]
@@ -310,4 +318,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Whole-trace paraphrasing",
+        "paraphrases are run by run_sentence_ablation_all.py")
     main()

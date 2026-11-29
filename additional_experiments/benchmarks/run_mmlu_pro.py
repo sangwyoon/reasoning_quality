@@ -12,18 +12,20 @@ from dotenv import load_dotenv
 from datasets import load_dataset
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS
-from paraphrase import split_reasoning_into_steps, TokenMasker, remove_one_step
+from llm_client import create_client, make_model_tag, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
 
 import measures
 
 load_dotenv()
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+VOCAB_SIZE = None
 PROVIDER = "vllm"
 MAX_WORKERS = 8
 SEED = 42
 MASK_RATIO = 0.1
+N_PROBES = 1
 THINKING_MODEL = False
 OUTDIR = "ablation_0524"
 
@@ -85,7 +87,7 @@ def extract_distribution(logprobs_content, labels):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, labels)
+    return measures.extract_choice_probs(logprobs_content, labels, VOCAB_SIZE)
 
 
 def kl_onehot(correct_token, dist):
@@ -122,8 +124,8 @@ def get_answer_dist(client, messages, labels, question_id="?"):
             model=MODEL, messages=messages, temperature=0,
             max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS)
         if resp.choices[0].logprobs and resp.choices[0].logprobs.content:
-            probs, _, info = extract_distribution(resp.choices[0].logprobs.content, labels)
-            return probs, info
+            probs, predicted, info = extract_distribution(resp.choices[0].logprobs.content, labels)
+            return probs, {**info, "predicted": predicted}
         raise ValueError("empty logprobs content")
     except Exception as e:
         print(f"[ERROR] {question_id}: get_answer_dist failed: {e}", file=sys.stderr)
@@ -148,7 +150,7 @@ def process_cot(client, row, idx, output_path):
             **thinking_kwargs(THINKING_MODEL, True))
         reasoning = resp1.choices[0].message.content
         if THINKING_MODEL:
-            reasoning = extract_think_block(reasoning)
+            reasoning = thinking_trace(resp1.choices[0])
 
         resp2 = client.chat.completions.create(
             model=MODEL, messages=[
@@ -169,6 +171,7 @@ def process_cot(client, row, idx, output_path):
 
     record = {
         "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(prompt),
         "category": row.get("category", ""),
         "n_options": len(row["options"]),
         "ground_truth": ground_truth,
@@ -177,6 +180,9 @@ def process_cot(client, row, idx, output_path):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
         "reasoning": reasoning,
@@ -222,6 +228,9 @@ def process_direct(client, row, idx, output_path):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
     }
@@ -242,25 +251,15 @@ def apply_mask10(text, seed_str, probe_id=0):
     return masked
 
 
-def duplicate_step(reasoning, seed_str):
-    _, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
-        return reasoning, -1
-    rng = random.Random(seed_str)
-    idx = rng.randint(0, len(steps) - 1)
-    new_steps = list(steps)
-    new_steps.insert(idx + 1, steps[idx])
-    return "\n\n".join(new_steps), idx
-
-
 KL_METRIC_KEYS = ("is_cot_correct", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "kl_oh_dup",
-                  "kl_oh_dup_m", "js_dup_dupm", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm")
+                  "kl_oh_dup_m", "js_dup_dupm", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm",
+                  "predicted_intact", "predicted_probes", "agree_rate")
 
 
-def write_error_record(output_path, question_id, ground_truth, condition):
-    """Store a record with ``error`` and empty metrics for an item whose request failed."""
+def write_error_record(output_path, question_id, ground_truth, condition, error=None):
+    """Store a record with ``error`` and empty metrics for an item whose request or metrics failed."""
     record = {"question_id": question_id, "ground_truth": ground_truth,
-              "error": f"answer distribution failed for condition {condition!r}"}
+              "error": error or f"answer distribution failed for condition {condition!r}"}
     record.update({k: None for k in KL_METRIC_KEYS})
     with write_lock:
         with open(output_path, "a") as f:
@@ -285,12 +284,17 @@ def process_kl(client, row, idx, output_path, cot_rec):
     sm_orig, _ = remove_one_step(reasoning, seed_base)
 
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
-    dup_m = apply_mask10(dup_orig, f"m10_{seed_base}_dup")
+    dup_m = apply_mask10(dup_orig, f"m10_{seed_base}_dup") if dup_orig is not None else None
     sm_m = apply_mask10(sm_orig, f"m10_{seed_base}_sm") if sm_orig is not None else None
 
     conditions = {"cot": cot_orig, "cot_m": cot_m,
                    "dup": dup_orig, "dup_m": dup_m,
                    "sm": sm_orig, "sm_m": sm_m}
+
+    for name, text in (("cot", cot_orig), ("dup", dup_orig), ("sm", sm_orig)):
+        for probe, key in enumerate(measures.probe_keys(f"{name}_m", N_PROBES)[1:], 1):
+            if text is not None:
+                conditions[key] = apply_mask10(text, f"m10_{seed_base}_{name}", probe)
 
     dists = {}
     infos = {}
@@ -307,14 +311,24 @@ def process_kl(client, row, idx, output_path, cot_rec):
         dists[name], infos[name] = res
 
     def compute(o, m):
-        return kl_onehot(ground_truth, dists[o]), kl_onehot(ground_truth, dists[m]), js_div(dists[o], dists[m], labels)
+        keys = measures.probe_keys(m, N_PROBES)
+        return (kl_onehot(ground_truth, dists[o]),
+                sum(kl_onehot(ground_truth, dists[k]) for k in keys) / len(keys),
+                sum(js_div(dists[o], dists[k], labels) for k in keys) / len(keys))
 
-    kl_c, kl_cm, js_c = compute("cot", "cot_m")
-    kl_d, kl_dm, js_d = compute("dup", "dup_m")
-    if "sm" in dists:
-        kl_s, kl_sm, js_s = compute("sm", "sm_m")
-    else:
-        kl_s = kl_sm = js_s = None
+    try:
+        kl_c, kl_cm, js_c = compute("cot", "cot_m")
+        if "dup" in dists:
+            kl_d, kl_dm, js_d = compute("dup", "dup_m")
+        else:
+            kl_d = kl_dm = js_d = None
+        if "sm" in dists:
+            kl_s, kl_sm, js_s = compute("sm", "sm_m")
+        else:
+            kl_s = kl_sm = js_s = None
+    except Exception as e:
+        print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
+        return write_error_record(output_path, question_id, ground_truth, None, str(e))
 
     record = {
         "question_id": question_id, "category": row.get("category", ""), "ground_truth": ground_truth,
@@ -322,7 +336,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
+        **measures.probe_agreement(
+            infos["cot"]["predicted"],
+            [infos[k]["predicted"] for k in measures.probe_keys("cot_m", N_PROBES)]),
+        "answer_distributions": dists,
+        "vocab_size": VOCAB_SIZE,
         "choice_mass_observed": {k: v["choice_mass_observed"] for k, v in infos.items()},
+        "tail_mass": {k: v["tail_mass"] for k, v in infos.items()},
+        "topk_mass": {k: v["topk_mass"] for k, v in infos.items()},
+        "topk_count": {k: v["topk_count"] for k, v in infos.items()},
         "n_choices_missing": {k: v["n_missing"] for k, v in infos.items()},
     }
 
@@ -344,7 +366,14 @@ def main():
                         help="top-k log-probabilities requested per answer position")
     parser.add_argument("--thinking-model", action="store_true",
                         help="Thinking model: thinking on for CoT, off for all other requests")
+    parser.add_argument("--vocab_size", type=int, default=None)
+    parser.add_argument("--n_probes", type=int, default=1,
+                        help="mask probes per trace in the KL phase")
     args = parser.parse_args()
+    if args.n_probes < 1:
+        parser.error("--n_probes must be at least 1")
+    global N_PROBES
+    N_PROBES = args.n_probes
     global THINKING_MODEL
     THINKING_MODEL = args.thinking_model
     measures.MC_TOP_LOGPROBS = args.top_logprobs
@@ -359,6 +388,9 @@ def main():
         global MAX_WORKERS
         MAX_WORKERS = args.workers
     MASK_RATIO = args.mask_ratio
+    global VOCAB_SIZE
+    VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
 
     model_tag = make_model_tag(MODEL)
     client = create_client(PROVIDER)
@@ -372,7 +404,7 @@ def main():
         cot_path = cot_dir / "mmlu_pro.jsonl"
         measures.write_run_config(
             cot_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="mmlu_pro", phase="cot", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(cot_path)
         pending = [(i, r) for i, r in enumerate(data) if f"mmlupro_{i}" not in completed]
         print(f"Phase 1: CoT (model: {MODEL}, pending: {len(pending)}/{len(data)})")
@@ -389,7 +421,7 @@ def main():
         dir_path = dir_dir / "mmlu_pro.jsonl"
         measures.write_run_config(
             dir_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="mmlu_pro", phase="direct", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(dir_path)
         pending = [(i, r) for i, r in enumerate(data) if f"mmlupro_{i}" not in completed]
         print(f"Phase 2: Direct (model: {MODEL}, pending: {len(pending)}/{len(data)})")
@@ -414,9 +446,10 @@ def main():
         kl_dir = Path(OUTDIR) / f"kl_mask10_mmlupro_{model_tag}"
         kl_dir.mkdir(parents=True, exist_ok=True)
         kl_path = kl_dir / "kl_mask10.jsonl"
+        measures.check_mask_ratio(kl_path.parent, MASK_RATIO, N_PROBES)
         measures.write_run_config(
             kl_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="mmlu_pro", phase="kl", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=N_PROBES, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(kl_path)
         pending = [(i, r, cot_map[f"mmlupro_{i}"]) for i, r in enumerate(data)
                     if f"mmlupro_{i}" not in completed and f"mmlupro_{i}" in cot_map]

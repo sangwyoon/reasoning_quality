@@ -16,6 +16,12 @@ MC_ROW = {"question_id": "gpqa_0", "mode": "mcq", "letters": "ABCD", "prompt": "
 MC_TOKENS = (("A", 0.7), ("B", 0.1), ("C", 0.1), ("D", 0.1))
 
 
+@pytest.fixture(autouse=True)
+def vocabulary(monkeypatch):
+    import run_sentence_ablation_all as R
+    monkeypatch.setattr(R, 'VOCAB_SIZE', 1000)
+
+
 def _editor(prompt):
     instruction, sentence = prompt.split("\n", 1)
     return ("NOT " if "invert" in instruction else "SAME ") + sentence
@@ -89,12 +95,12 @@ def test_records_without_predictions_are_rerun(tmp_path):
 def test_top_logprobs_applies_to_both_answer_kinds(monkeypatch):
     import argparse
     import run_sentence_ablation_all as R
-    for attr in ("MODEL", "PROVIDER", "TOP_LOGPROBS"):
+    for attr in ("MODEL", "PROVIDER", "TOP_LOGPROBS", "VOCAB_SIZE"):
         monkeypatch.setattr(R, attr, getattr(R, attr))
     monkeypatch.setattr(measures, "MC_TOP_LOGPROBS", 200)
     parser = argparse.ArgumentParser()
     R.add_arguments(parser)
-    R.configure(parser.parse_args(["--top_logprobs", "37"]))
+    R.configure(parser.parse_args(["--top_logprobs", "37", "--vocab_size", "1000"]))
     assert R.TOP_LOGPROBS == measures.MC_TOP_LOGPROBS == 37
 
 
@@ -130,7 +136,7 @@ def test_open_ended_record_stores_answer_and_correctness(tmp_path, monkeypatch):
     assert len(generations) == 5 and {c["max_tokens"] for c in generations} == {100}
 
 
-def test_empty_generated_answer_is_error_record(tmp_path, monkeypatch):
+def test_empty_generated_answer_is_incorrect_and_keeps_measures(tmp_path, monkeypatch):
     import run_sentence_ablation_all as R
     monkeypatch.setattr(R, "PROVIDER", "openai")
     monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
@@ -147,7 +153,10 @@ def test_empty_generated_answer_is_error_record(tmp_path, monkeypatch):
            "answer_text": "42", "gen_max_tokens": 100}
     _, rec, _, _ = _run(tmp_path, row=row, cot={"reasoning": TRACE, "ground_truth": "42"},
                         tokens=(("42", 0.5),), content="")
-    assert "empty answer" in rec["error"]
+    assert rec["error"] is None
+    for v in ("orig", "del", "mask", "para", "neg"):
+        assert rec[f"generated_answer_{v}"] == "" and rec[f"is_correct_{v}"] is False
+        assert rec[f"kl_oh_{v}"] is not None
 
 
 def test_editor_is_opus_on_an_anthropic_client(monkeypatch):
@@ -167,7 +176,7 @@ def test_editor_is_opus_on_an_anthropic_client(monkeypatch):
     monkeypatch.setitem(_sys.modules, "anthropic", fake)
     monkeypatch.setattr(R, "MODEL", "model-under-test")
     assert R.make_editor(R.DEFAULT_EDITOR_MODEL)("prompt") == "edited"
-    assert seen[0]["model"] == "claude-opus-4-7" and seen[0]["max_tokens"] == 256
+    assert seen[0]["model"] == "claude-opus-4-7" and seen[0]["max_tokens"] == 4096
     assert "temperature" not in seen[0]
 
 
@@ -189,11 +198,12 @@ def test_runner_main_writes_config_and_records(monkeypatch, tmp_path, name, argv
     cot.parent.mkdir(parents=True)
     cot.write_text(json.dumps({"question_id": "gpqa_0", "reasoning": TRACE,
                                "ground_truth": "A"}) + "\n")
-    monkeypatch.setattr(sys, "argv", [name, "--model", "m", "--draw", "1",
+    monkeypatch.setattr(sys, "argv", [name, "--model", "m", "--vocab_size", "1000", "--draw", "1",
                                       "--editor_model", "editor-x"] + argv)
     module.main()
     out = tmp_path / "results" / "abl_sent_gpqa_m_draw1"
     config = json.loads((out / "run_config.json").read_text())
     assert config["editor_model"] == "editor-x" and config["draw"] == 1
+    assert config["mask_ratio"] == A.MASK_RATIO == 0.1
     record = json.loads((out / "abl_sent.jsonl").read_text())
     assert record["error"] is None and record["editor_model"] == "editor-x"

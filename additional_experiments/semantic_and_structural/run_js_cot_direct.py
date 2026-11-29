@@ -2,7 +2,6 @@
 import sys
 import json
 import math
-import re
 import argparse
 import threading
 from pathlib import Path
@@ -11,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag
+from llm_client import create_client, make_model_tag, check_reasoning_support, require_prefix_continuation
 import measures
 import vllm_server
 
@@ -51,10 +50,11 @@ write_lock = threading.Lock()
 
 
 def extract_boxed_answer(solution: str) -> str:
-    matches = re.findall(r'\\\\boxed\{([^}]+)\}', solution)
-    if not matches:
-        matches = re.findall(r'\\boxed\{([^}]+)\}', solution)
-    return matches[-1] if matches else ""
+    return measures.extract_boxed_answer(solution)
+
+
+def gold_answer(row):
+    return row.get("answer", extract_boxed_answer(row.get("solution", "")))
 
 
 def load_data():
@@ -99,10 +99,7 @@ def extract_distribution(logprobs_content):
 
 
 def kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def js_div(dist_p, mass_p, dist_q, mass_q):
@@ -158,7 +155,7 @@ def process_item(client, row, idx, output_path, cot_rec):
         question_id = f"math_t_{idx}"
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         record = {"question_id": question_id, "type": row.get("type", ""),
-                  "ground_truth": extract_boxed_answer(row["solution"]), "error": str(e)}
+                  "ground_truth": gold_answer(row), "error": str(e)}
         record.update({k: None for k in ITEM_METRIC_KEYS})
         with write_lock:
             with open(output_path, "a") as f:
@@ -169,9 +166,10 @@ def process_item(client, row, idx, output_path, cot_rec):
 def _compute_item(client, row, idx, output_path, cot_rec):
     question_id = f"math_t_{idx}"
     problem = row["problem"]
-    correct_answer = extract_boxed_answer(row["solution"])
+    correct_answer = gold_answer(row)
     if not correct_answer.strip():
         raise ValueError("empty gold answer")
+    measures.check_pairing(cot_rec, question_id, COT_TEMPLATE.format(problem=problem), correct_answer)
 
     reasoning = cot_rec.get("reasoning", "")
     if cot_rec.get("error") is not None or not reasoning:
@@ -248,6 +246,8 @@ def main():
         MAX_WORKERS = args.workers
     TOP_LOGPROBS = args.top_logprobs
     VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER)
+    require_prefix_continuation(PROVIDER)
 
     model_tag = make_model_tag(MODEL)
     client = create_client(PROVIDER)

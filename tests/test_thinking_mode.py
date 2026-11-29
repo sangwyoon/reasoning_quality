@@ -35,7 +35,8 @@ def test_thinking_kwargs_and_block():
     assert llm_client.thinking_kwargs(True, True) == {
         "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
     assert llm_client.extract_think_block("<think> a </think> b") == "a"
-    assert llm_client.extract_think_block("plain") == "plain"
+    with pytest.raises(ValueError):
+        llm_client.extract_think_block("plain")
 
 
 @pytest.mark.parametrize("name", OPEN)

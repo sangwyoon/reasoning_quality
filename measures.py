@@ -12,6 +12,7 @@ Replaces the copy-pasted helpers in the run_*.py scripts:
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import re
@@ -23,16 +24,30 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 # Number of top logprobs requested for single-token multiple-choice answers.
 MC_TOP_LOGPROBS = 200
 
-# Floor used only to keep log() finite when a probability is exactly 0.
-_PROB_FLOOR = 1e-300
-# Fill used only in the degenerate case where the returned top-k covers all mass
-# (tail_mass == 0) but a valid choice is still missing.
-_MIN_FILL = 1e-10
-
 NUMERIC_TOL = 1e-9
 
+# Returned log-probabilities are rounded (often float32); a top-k that holds
+# essentially all mass can sum slightly above one. Such excess is treated as
+# rounding and gives zero residual mass.
+MASS_ROUNDING_TOL = 1e-5
+
 # Version of the measurement definitions implemented in this module.
-MEASURES_VERSION = "1"
+MEASURES_VERSION = "2"
+
+# Measurement conventions, written to every run_config.json. No floor changes
+# the positive-probability necessity definition.
+MEASUREMENT_POLICY = {
+    "log_base": "natural",
+    "probability_completion": "uniform over unreturned vocabulary entries",
+    "nll_log_floor": None,
+    "zero_reference_probability": "reject NLL; outside necessity definition domain",
+    "necessity_domain": "strictly positive reference probability in both contexts",
+    "choice_aliases": "strip surrounding whitespace and trailing periods; sum observed aliases",
+    "unobserved_choice_aliases": "one residual vocabulary entry per absent label",
+    "masking_unit": "maximal non-whitespace run (not native tokenizer tokens)",
+    "masking_selection": "independent Bernoulli per unit; no forced minimum",
+    "masking_symbol": "<redacted_UNK>",
+}
 
 DEFAULT_JUDGE_MODEL = "gpt-4.1-nano"
 JUDGE_PROMPT = (
@@ -60,31 +75,80 @@ def normalize_choice_token(token: str) -> str:
     return token.strip().rstrip(".")
 
 
+def _completion_default(dist: Mapping[str, float], mass: float, vocab_size: int) -> float:
+    """Validate a top-k distribution and return its uniform residual probability.
+
+    ``mass`` must describe exactly the explicit entries. An inconsistent support
+    or mass cannot define the normalized distribution assumed by the JS bound.
+    """
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size <= 0:
+        raise ValueError("vocab_size must be a positive integer")
+    if len(dist) > vocab_size:
+        raise ValueError("returned support exceeds vocab_size")
+    if any(not math.isfinite(p) or p < 0 or p > 1 for p in dist.values()):
+        raise ValueError("explicit probabilities must be finite and in [0, 1]")
+    total = math.fsum(dist.values())
+    if not math.isfinite(mass) or not -NUMERIC_TOL <= mass <= 1 + MASS_ROUNDING_TOL:
+        raise ValueError("top-k mass must be finite and in [0, 1]")
+    if abs(total - mass) > NUMERIC_TOL or total > 1 + MASS_ROUNDING_TOL:
+        raise ValueError("top-k mass does not match the explicit probabilities")
+    remaining = vocab_size - len(dist)
+    if not remaining:
+        if abs(mass - 1.0) > MASS_ROUNDING_TOL:
+            raise ValueError("full vocabulary support must contain total probability one")
+        return 0.0
+    return max(0.0, 1.0 - mass) / remaining
+
+
+def topk_distribution(items: Iterable[Any], vocab_size: int) -> tuple[dict[str, float], float]:
+    """Extract explicit top-k entries without silently merging token identities.
+
+    Text-only logprob responses cannot distinguish two token IDs decoding to
+    the same text. Reject that ambiguous representation instead of overwriting
+    an entry while still counting both entries in the residual denominator.
+    """
+    distribution = {}
+    for item in items:
+        token, logprob = _item_fields(item)
+        if token in distribution:
+            raise ValueError("duplicate returned token text; distinct vocabulary entries require distinct identities")
+        if math.isnan(logprob) or logprob > 0:
+            raise ValueError("log probabilities must be nonpositive and not NaN")
+        distribution[token] = math.exp(logprob)
+    if not distribution:
+        raise ValueError("empty returned top-k distribution")
+    mass = math.fsum(distribution.values())
+    _completion_default(distribution, mass, vocab_size)
+    return distribution, mass
+
+
 def choice_distribution(
     top_logprobs_items: Iterable[Any],
     valid_labels: Sequence[str],
+    vocab_size: int,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Build a normalised distribution over ``valid_labels`` from top-k logprobs.
 
-    Choices absent from the returned top-k get a nonzero fill
-    ``min(tail_mass, smallest_returned_prob) / n_missing`` where
-    ``tail_mass = max(0, 1 - sum(all returned top-k probs))``; the result is then
-    renormalised over the valid labels.  Several tokens mapping to the same label
+    Each choice absent from the returned top-k gets
+    ``tail_mass / (vocab_size - number of returned tokens)`` where
+    ``tail_mass = max(0, 1 - sum(all returned top-k probs))`` (same completion as
+    ``completed_token_prob``); the result is then renormalised over the valid
+    labels.  Several tokens mapping to the same label
     (e.g. "A" and " A") are summed.
 
     Returns ``(dist, info)`` with ``info`` keys ``choice_mass_observed`` (sum of
-    observed choice probs before fill), ``n_missing``, ``tail_mass``.
+    observed choice probs before fill), ``n_missing``, ``tail_mass``, ``topk_mass``
+    (sum of all returned probs) and ``topk_count``.
 
     Raises ValueError if no valid label is observed at all (no information; the
     caller must skip the item rather than invent a distribution).
     """
     labels = tuple(valid_labels)
+    if not labels or len(set(labels)) != len(labels) or any(not lab for lab in labels):
+        raise ValueError("valid_labels must contain distinct nonempty labels")
     observed: dict[str, float] = {}
-    all_probs: list[float] = []
-    for item in top_logprobs_items:
-        token, logprob = _item_fields(item)
-        prob = math.exp(logprob)
-        all_probs.append(prob)
+    explicit, topk_mass = topk_distribution(top_logprobs_items, vocab_size)
+    for token, prob in explicit.items():
         label = normalize_choice_token(token)
         if label in labels:
             observed[label] = observed.get(label, 0.0) + prob
@@ -92,21 +156,26 @@ def choice_distribution(
     if not observed:
         raise ValueError("none of the valid choices appear in the returned top-k logprobs")
 
-    tail_mass = max(0.0, 1.0 - sum(all_probs))
-    smallest = min(all_probs)
-    missing = [lab for lab in labels if lab not in observed]
-    n_missing = len(missing)
+    default = _completion_default(explicit, topk_mass, vocab_size)
+    tail_mass = max(0.0, 1.0 - topk_mass)
+    n_missing = sum(lab not in observed for lab in labels)
     fill = 0.0
     if n_missing:
-        fill = max(min(tail_mass, smallest) / n_missing, _MIN_FILL)
+        if n_missing > vocab_size - len(explicit):
+            raise ValueError("missing choice labels exceed unreturned vocabulary support")
+        fill = default
 
     raw = {lab: observed.get(lab, fill) for lab in labels}
     total = sum(raw.values())
+    if total <= 0:
+        raise ValueError("valid choices have zero completed probability mass")
     dist = {lab: v / total for lab, v in raw.items()}
     info = {
         "choice_mass_observed": sum(observed.values()),
         "n_missing": n_missing,
         "tail_mass": tail_mass,
+        "topk_mass": topk_mass,
+        "topk_count": len(explicit),
     }
     return dist, info
 
@@ -114,27 +183,33 @@ def choice_distribution(
 def extract_choice_probs(
     logprobs_content: Sequence[Any],
     valid_labels: Sequence[str],
+    vocab_size: int,
 ) -> tuple[dict[str, float], str, dict[str, Any]]:
     """Convenience wrapper over an API ``logprobs.content`` list (first token only).
 
     Returns ``(dist, predicted_label, info)``: the label is the most probable
-    valid label observed in the top-k, whatever token was generated;
+    valid label in the completed choice distribution, whatever token was generated;
     ``info["first_token"]`` keeps the generated token.  Raises ValueError on empty
     content or when no valid label is observed.
     """
     if not logprobs_content:
         raise ValueError("empty logprobs content")
     first = logprobs_content[0]
-    dist, info = choice_distribution(first.top_logprobs, valid_labels)
-    observed = {normalize_choice_token(_item_fields(item)[0]) for item in first.top_logprobs}
-    predicted = max((lab for lab in valid_labels if lab in observed), key=dist.__getitem__)
+    dist, info = choice_distribution(first.top_logprobs, valid_labels, vocab_size)
+    predicted = max(valid_labels, key=dist.__getitem__)
     info["first_token"] = first.token.strip()
     return dist, predicted, info
 
 
 def kl_onehot_choice(dist: Mapping[str, float], correct_label: str) -> float:
     """NLL of the correct label (= KL(one-hot || dist))."""
-    return -math.log(max(dist.get(correct_label, 0.0), _PROB_FLOOR))
+    return _positive_nll(dist.get(correct_label, 0.0))
+
+
+def _positive_nll(probability: float) -> float:
+    if not math.isfinite(probability) or not 0 < probability <= 1:
+        raise ValueError("reference probability must be positive and at most one; no NLL floor is applied")
+    return -math.log(probability)
 
 
 def js_choice(
@@ -144,6 +219,15 @@ def js_choice(
 ) -> float:
     """Jensen-Shannon divergence (nats) between two choice distributions."""
     keys = tuple(labels) if labels is not None else tuple(set(dist_p) | set(dist_q))
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("JS support must contain distinct labels")
+    for dist in (dist_p, dist_q):
+        if any(k not in keys and p != 0 for k, p in dist.items()):
+            raise ValueError("JS support excludes positive probability mass")
+        values = [dist.get(key, 0.0) for key in keys]
+        if (any(not math.isfinite(p) or not 0 <= p <= 1 for p in values)
+                or abs(math.fsum(values) - 1.0) > NUMERIC_TOL):
+            raise ValueError("JS requires normalized nonnegative distributions")
     js = 0.0
     for key in keys:
         pv = dist_p.get(key, 0.0)
@@ -170,8 +254,10 @@ def js_open_ended(
     of explicit tokens plus an aggregate term for the ``n_rest`` tokens in neither.
     """
     union = set(dist_p) | set(dist_q)
-    p_def = max(0.0, 1.0 - mass_p) / max(1, vocab_size - len(dist_p))
-    q_def = max(0.0, 1.0 - mass_q) / max(1, vocab_size - len(dist_q))
+    if len(union) > vocab_size:
+        raise ValueError("combined returned support exceeds vocab_size")
+    p_def = _completion_default(dist_p, mass_p, vocab_size)
+    q_def = _completion_default(dist_q, mass_q, vocab_size)
 
     def term(pv: float, qv: float) -> float:
         mv = 0.5 * (pv + qv)
@@ -211,11 +297,77 @@ def completed_token_prob(
 
     A token absent from the top-k receives the tail mass spread uniformly over the
     ``vocab_size - len(dist)`` tokens that were not returned (same completion as
-    ``js_open_ended``); the result is never exactly 0.
+    ``js_open_ended``); the result is 0 only when the top-k covers all mass.
     """
-    if dist.get(token, 0.0) > 0:
+    default = _completion_default(dist, mass, vocab_size)
+    if token in dist:
         return dist[token]
-    return max(tail_mass(mass), 1e-10) / max(1, vocab_size - len(dist))
+    if len(dist) == vocab_size:
+        raise ValueError("reference token is outside the declared full vocabulary support")
+    return default
+
+
+def kl_open_ended(dist_p, mass_p, dist_q, mass_q, vocab_size):
+    """KL in nats over the union and the uniformly completed residual vocabulary.
+
+    Exact zero q with positive p gives infinity; never truncate negative partial
+    sums or silently substitute a different completed distribution.
+    """
+    union = set(dist_p) | set(dist_q)
+    if len(union) > vocab_size:
+        raise ValueError("combined returned support exceeds vocab_size")
+    pd = _completion_default(dist_p, mass_p, vocab_size)
+    qd = _completion_default(dist_q, mass_q, vocab_size)
+    def term(p, q):
+        return 0.0 if p == 0 else (math.inf if q == 0 else p * (math.log(p) - math.log(q)))
+    value = sum(term(dist_p.get(t, pd), dist_q.get(t, qd)) for t in union)
+    rest = vocab_size - len(union)
+    if rest > 0:
+        value += rest * term(pd, qd)
+    return max(0.0, value)
+
+
+def gold_token_nll(token, dist, mass, vocab_size):
+    """Exact NLL on the paper's positive-reference-probability domain."""
+    return _positive_nll(completed_token_prob(dist, mass, token, vocab_size))
+
+
+def reference_probability_status(probabilities: Iterable[float]) -> dict[str, Any]:
+    """Expose zero reference probabilities rather than calling them valid necessity.
+
+    Pass one probability per evaluated gold token (one for a choice answer).
+    Length-normalized open-ended likelihood gain requires positivity at every
+    reference position in each context.
+    """
+    values = list(probabilities)
+    if not values or any(not math.isfinite(p) or not 0 <= p <= 1 for p in values):
+        raise ValueError("reference probabilities must be a nonempty finite sequence in [0, 1]")
+    return {"reference_positions": len(values),
+            "zero_reference_positions": sum(p == 0 for p in values),
+            "nll_floor_applied": False,
+            "positive_reference_probability": all(p > 0 for p in values),
+            "gold_probability_valid": all(p > 0 for p in values)}
+
+
+def source_identity():
+    """Hash actual source bytes, including uncommitted/untracked source files."""
+    root = Path(__file__).resolve().parent
+    files = sorted(p for p in root.rglob('*') if p.is_file()
+                   and p.suffix in ('.py', '.sh', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg')
+                   and not any(part.startswith('.') or part in ('__pycache__', 'results', 'out')
+                               for part in p.relative_to(root).parts))
+    digest = hashlib.sha256()
+    for p in files:
+        digest.update(str(p.relative_to(root)).encode() + b'\0' + p.read_bytes() + b'\0')
+    try:
+        status = subprocess.run(['git', 'status', '--porcelain'], cwd=root,
+                                capture_output=True, text=True, timeout=10)
+        dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        dirty = None
+    return {'source_sha256': digest.hexdigest(),
+            'source_hash_scope': 'non-hidden .py/.sh/.txt/.yaml/.yml/.toml/.ini/.cfg files excluding results/out/__pycache__',
+            'source_file_count': len(files), 'git_dirty': dirty}
 
 
 # Checked in order against the lower-cased model name.
@@ -265,11 +417,80 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     config = dict(fields)
     config.setdefault("top_logprobs_requested", config.get("top_logprobs", MC_TOP_LOGPROBS))
     config["git_commit"] = git_commit_hash()
+    config.update(source_identity())
     config["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     config["measures_version"] = MEASURES_VERSION
+    config["measurement_policy"] = dict(MEASUREMENT_POLICY)
     out = directory / "run_config.json"
     out.write_text(json.dumps(config, indent=2, ensure_ascii=False, default=str) + "\n")
     return out
+
+
+def check_mask_ratio(directory: Any, mask_ratio: float, n_probes: Optional[int] = None) -> None:
+    """Refuse to resume into perturbation results written with another ``mask_ratio``
+    (or, when given, another ``n_probes``).
+
+    Call before ``write_run_config``, which replaces the recorded values.
+    """
+    directory = Path(directory)
+    config = directory / "run_config.json"
+    if not config.exists() or not any(p.stat().st_size for p in directory.glob("*.jsonl")):
+        return
+    recorded = json.loads(config.read_text())
+    previous = recorded.get("mask_ratio")
+    if previous != mask_ratio:
+        raise ValueError(
+            f"{directory} holds results produced with mask_ratio={previous}, not "
+            f"{mask_ratio}; move or delete them before running with another ratio")
+    if n_probes is not None and recorded.get("n_probes") != n_probes:
+        raise ValueError(
+            f"{directory} holds results produced with n_probes={recorded.get('n_probes')}, not "
+            f"{n_probes}; move or delete them before running with another number of probes")
+
+
+def probe_keys(name: str, n_probes: int) -> list[str]:
+    """Condition names of the mask probes; probe 0 keeps ``name``."""
+    if isinstance(n_probes, bool) or not isinstance(n_probes, int) or n_probes < 1:
+        raise ValueError("n_probes must be a positive integer")
+    return [name] + [f"{name}_p{probe}" for probe in range(1, n_probes)]
+
+
+def probe_agreement(intact: str, probes: Sequence[str]) -> dict[str, Any]:
+    """Predicted labels per mask probe and their agreement with the intact-trace answer."""
+    if not probes:
+        raise ValueError("at least one masking probe is required")
+    return {"predicted_intact": intact, "predicted_probes": list(probes),
+            "n_probes": len(probes),
+            "agree_rate": sum(label == intact for label in probes) / len(probes)}
+
+
+def prompt_sha256(prompt: str) -> str:
+    """Identifier of the CoT prompt a trace was generated for."""
+    return hashlib.sha256(prompt.encode()).hexdigest()
+
+
+def check_pairing(cot_record: Mapping[str, Any], question_id: str, prompt: str,
+                  ground_truth: Any = None, require_prompt: bool = False) -> None:
+    """ValueError unless ``cot_record`` was generated for this question.
+
+    The stored prompt hash and gold answer are compared when present;
+    ``require_prompt`` also rejects a record without a hash.
+    """
+    stored = cot_record.get("prompt_sha256")
+    if stored is None and require_prompt:
+        raise ValueError(f"{question_id}: CoT record has no prompt_sha256, so its question "
+                         "cannot be verified; regenerate the CoT outputs")
+    if stored is not None and stored != prompt_sha256(prompt):
+        raise ValueError(f"{question_id}: the CoT trace was generated for a different prompt")
+    gold = cot_record.get("ground_truth")
+    if ground_truth is not None and gold is not None and str(gold).strip() != str(ground_truth).strip():
+        raise ValueError(f"{question_id}: gold answer {ground_truth!r} differs from the CoT "
+                         f"record's {gold!r}")
+
+
+def reject_off_protocol(what: str, instead: str) -> None:
+    """Stop a command-line path that differs from the published protocol."""
+    raise SystemExit(f"{what} does not follow the published protocol and is disabled; {instead}")
 
 
 def judge_equivalent(client: Any, model: str, gold: str, pred: str) -> bool:
@@ -337,18 +558,39 @@ def _unwrap(text: str, command: str) -> str:
         text = text[:start] + inner + text[end:]
 
 
+def _braced(text: str, begin: int) -> Optional[str]:
+    """Text from ``begin`` to the brace closing an already open one; None if unclosed."""
+    depth, i = 1, begin
+    while i < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return text[begin: i - 1] if depth == 0 else None
+
+
+def extract_boxed_answer(text: str) -> str:
+    """Content of the last closed, non-empty ``\\boxed{...}``, else "".
+
+    A double-backslash ``\\\\boxed{...}`` anywhere takes precedence.
+    """
+    for marker in ("\\\\boxed{", "\\boxed{"):
+        start = text.rfind(marker)
+        while start >= 0:
+            content = _braced(text, start + len(marker))
+            if content:
+                return content
+            start = text.rfind(marker, 0, start)
+    return ""
+
+
 def _last_boxed(text: str) -> str:
     """Content of the last ``\\boxed{...}`` (balanced braces) if present, else text."""
     marker = "\\boxed{"
     start = text.rfind(marker)
     if start < 0:
         return text
-    depth, i = 1, start + len(marker)
-    begin = i
-    while i < len(text) and depth:
-        depth += {"{": 1, "}": -1}.get(text[i], 0)
-        i += 1
-    return text[begin: i - 1] if depth == 0 else text[begin:]
+    begin = start + len(marker)
+    content = _braced(text, begin)
+    return text[begin:] if content is None else content
 
 
 def normalize_answer(text: str) -> str:

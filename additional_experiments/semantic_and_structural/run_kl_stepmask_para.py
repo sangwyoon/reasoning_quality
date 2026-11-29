@@ -2,7 +2,6 @@
 import sys
 import json
 import math
-import re
 import random
 import argparse
 import threading
@@ -62,8 +61,7 @@ write_lock = threading.Lock()
 
 
 def extract_boxed_answer(solution: str) -> str:
-    matches = re.findall(r'\\boxed\{([^}]+)\}', solution)
-    return matches[-1] if matches else ""
+    return measures.extract_boxed_answer(solution)
 
 
 def load_data():
@@ -108,21 +106,11 @@ def extract_distribution(logprobs_content):
 
 
 def kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def kl_pq(dist_p, mass_p, dist_q, mass_q):
-    q_def = max(1e-10, 1.0 - mass_q) / max(1, VOCAB_SIZE - len(dist_q))
-    kl = 0.0
-    for tok, pv in dist_p.items():
-        if pv <= 0:
-            continue
-        qv = dist_q.get(tok, q_def)
-        kl += pv * math.log(pv / max(qv, 1e-30))
-    return max(kl, 0.0)
+    return measures.kl_open_ended(dist_p, mass_p, dist_q, mass_q, VOCAB_SIZE)
 
 
 def js_div(dist_p, mass_p, dist_q, mass_q):
@@ -361,4 +349,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Paraphrasing a step-removed trace",
+        "SM with masking is the kl phase of the mask-10% runners")
     main()

@@ -138,6 +138,14 @@ def test_prompts_are_exact_and_sentence_follows_on_new_line():
         ("Here is the paraphrased sentence:\nNew words.", "New words."),
         ("“Curly.”", "Curly."),
         ("  plain  ", "plain"),
+        ("Here is the key relation: x = 2y.", "Here is the key relation: x = 2y."),
+        ("The inverted pendulum has period T: it grows with length.",
+         "The inverted pendulum has period T: it grows with length."),
+        ("Okay, so the ratio is fixed: 3 to 1.", "Okay, so the ratio is fixed: 3 to 1."),
+        ("Revised estimate: 42 units.", "Revised estimate: 42 units."),
+        ("`x` is larger than `y`", "`x` is larger than `y`"),
+        ('"Rate" means "speed"', '"Rate" means "speed"'),
+        ("'a' precedes 'b'", "'a' precedes 'b'"),
     ],
 )
 def test_response_cleaning(raw, expected):
@@ -193,6 +201,18 @@ def test_single_short_trace_gets_one_edit():
     out = S.build_perturbation_set("Only one. Two here. Three now.", seed=1, llm=_fake(calls))
     assert out["n_selected"] == 1
     assert len(calls) == 2
+
+
+def test_sentence_pairs_preserve_actual_editor_outputs_without_extra_calls():
+    trace='One sentence. Another sentence. Third sentence.'
+    calls=[]
+    result=S.build_draw(trace,1,_fake(calls))
+    assert len(calls)==2*len(result['indices'])
+    segments=S.split_sentences(trace)
+    for pair in result['sentence_pairs']:
+        assert pair['original']==segments[pair['sentence_index']].strip()
+        assert pair['paraphrase'] in result['paraphrase']
+        assert pair['meaning_breaking'] in result['meaning_breaking']
 
 
 def test_empty_trace_makes_no_calls_and_is_unchanged():

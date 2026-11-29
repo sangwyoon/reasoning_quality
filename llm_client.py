@@ -2,7 +2,6 @@
 
 import math
 import os
-import re
 
 from dotenv import load_dotenv
 
@@ -72,15 +71,9 @@ def _normalize_logprobs(choice):
 
     normalized = []
     for i, (tok, tok_lp) in enumerate(zip(tokens, token_logprobs)):
-        # Exclude EOS token
-        if tok.startswith("<|") and tok.endswith("|>"):
-            continue
-
         alts = []
         if top_lps and i < len(top_lps) and isinstance(top_lps[i], dict):
             for alt_tok, alt_lp in top_lps[i].items():
-                if alt_tok.startswith("<|") and alt_tok.endswith("|>"):
-                    continue
                 alts.append(_TokenLogprob(alt_tok, alt_lp))
 
         normalized.append(_TokenInfo(tok, tok_lp, alts))
@@ -115,7 +108,7 @@ def create_client(provider="openai"):
 
 
 class _VLLMClient:
-    """vLLM server wrapper. Auto-injects enable_thinking=false for thinking models."""
+    """vLLM wrapper with family-specific, same-checkpoint request protocols."""
 
     def __init__(self):
         from openai import OpenAI
@@ -129,17 +122,49 @@ class _VLLMClient:
             self.completions = self._Completions(client)
 
         class _Completions:
+            # System prompt that switches Ministral 3 Reasoning into thinking mode.
+            MISTRAL_REASONING_SP = (
+                "# HOW YOU SHOULD THINK AND ANSWER\n\n"
+                "First draft your thinking process (inner monologue) until you arrive at a response. "
+                "Format your response using Markdown, and use LaTeX for any mathematical equations. "
+                "Write both your thoughts and the response in the same language as the input.\n\n"
+                "Your thinking process must follow the template below:[THINK]Your thoughts or/and draft, "
+                "like working through an exercise on scratch paper. Be as casual and as long as you want "
+                "until you are confident to generate the response to the user.[/THINK]Here, provide a "
+                "self-contained response."
+            )
+
             def __init__(self, client):
                 self._client = client
 
             def create(self, **kwargs):
-                # Preserve existing extra_body while disabling thinking
-                extra_body = kwargs.pop("extra_body", {}) or {}
-                if "chat_template_kwargs" not in extra_body:
+                extra_body = dict(kwargs.pop("extra_body", {}) or {})
+                model_name = str(kwargs.get('model', '')).lower()
+                if is_ministral_reasoning(model_name):
+                    # Mistral's native tokenizer does not accept Qwen template
+                    # kwargs. This dictionary is only our caller-side carrier.
+                    template = extra_body.pop('chat_template_kwargs', {}) or {}
+                    enable = template.get('enable_thinking', False)
+                    if type(enable) is not bool:
+                        raise ValueError('enable_thinking must be an explicit boolean')
+                    messages = list(kwargs.get('messages', []))
+                    if enable:
+                        # Keep a caller-supplied system message; otherwise add this one.
+                        if not messages or messages[0].get('role') != 'system':
+                            messages.insert(0, {'role': 'system', 'content': self.MISTRAL_REASONING_SP})
+                    else:
+                        # Never carry our thinking prompt into answer extraction
+                        # or prefix continuation, even if an on-request is reused.
+                        messages = [message for message in messages
+                            if not (message.get('role') == 'system'
+                                    and message.get('content') == self.MISTRAL_REASONING_SP)]
+                    kwargs['messages'] = messages
+                elif 'qwen3' in model_name and 'chat_template_kwargs' not in extra_body:
                     # Only disable thinking when continue_final_message is not set
                     if "continue_final_message" not in extra_body:
                         extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-                kwargs["extra_body"] = extra_body
+                if extra_body:
+                    kwargs["extra_body"] = extra_body
                 return self._client.chat.completions.create(**kwargs)
 
 
@@ -162,7 +187,7 @@ class _LiteLLMClient:
             @staticmethod
             def create(**kwargs):
                 import litellm
-                litellm.drop_params = True
+                litellm.drop_params = False
                 resp = litellm.completion(**kwargs)
 
                 # Normalize logprobs format
@@ -216,24 +241,117 @@ _EMPTY_THINK_BLOCK = "<think>\n\n</think>\n\n"
 
 
 def thinking_kwargs(thinking_model: bool, enable: bool) -> dict:
-    """Request kwargs that toggle thinking on a thinking model; empty otherwise."""
+    """Explicit mode request; vLLM translates it for Qwen3 or Ministral.
+
+    For Ministral, this controls the reference system-prompt protocol, not an
+    assertion about unobservable internal reasoning being enabled or disabled.
+    """
     if not thinking_model:
         return {}
     return {"extra_body": {"chat_template_kwargs": {"enable_thinking": enable}}}
 
 
+_NO_THINK_BLOCK = "thinking output has no closed, non-empty think block"
+
+
 def extract_think_block(text: str) -> str:
-    """Content of the first <think> block, or the whole text when there is none."""
-    match = re.search(r"<think>(.*?)</think>", text, re.DOTALL)
-    return match.group(1).strip() if match else text
+    """First closed Qwen ``<think>`` or Ministral ``[THINK]`` block.
+
+    A server may consume the opening marker. Its closing marker remains
+    required, so truncated or empty traces do not silently become valid traces.
+    """
+    candidates = [(text.find(close), opening, close)
+        for opening, close in (('<think>', '</think>'), ('[THINK]', '[/THINK]'))
+        if close in text]
+    if not candidates:
+        raise ValueError(_NO_THINK_BLOCK)
+    _, opening, close = min(candidates)
+    head = text.partition(close)[0]
+    trace = head.split(opening, 1)[-1].strip()
+    if not trace:
+        raise ValueError(_NO_THINK_BLOCK)
+    return trace
 
 
-def raw_teacher_force_step(client, model, messages, prefix, top_logprobs):
+def thinking_trace(choice) -> str:
+    """Trace of a thinking-mode response.
+
+    A server with a reasoning parser returns a separate field. A normally
+    stopped parsed trace may have no final answer, as the trace prompt requests.
+    """
+    message = choice.message
+    parsed = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+    if not parsed:
+        return extract_think_block(message.content or "")
+    if not (message.content or "").strip() and getattr(choice,'finish_reason',None) != 'stop':
+        raise ValueError(_NO_THINK_BLOCK)
+    if not parsed.strip():
+        raise ValueError(_NO_THINK_BLOCK)
+    return parsed.strip()
+
+
+def is_ministral_reasoning(model: str) -> bool:
+    """True for a Ministral reasoning checkpoint."""
+    name = str(model).lower()
+    return 'ministral' in name and 'reasoning' in name
+
+
+def check_reasoning_support(model: str, provider: str, thinking_model: bool = False,
+                            generates_trace: bool = True) -> None:
+    """Raise at startup for a model / mode combination the runners cannot run correctly.
+
+    Thinking mode needs vLLM: Qwen3 switches it with a chat-template option,
+    Ministral reasoning uses a system prompt for thinking mode.
+    """
+    name = model.lower()
+    supported = 'qwen3' in name or is_ministral_reasoning(model)
+    if thinking_model and not (supported and provider == 'vllm'):
+        raise ValueError('--thinking-model supports Qwen3 or Ministral Reasoning with --provider vllm only')
+    if is_ministral_reasoning(model) and provider != 'vllm':
+        raise ValueError('Ministral Reasoning system-prompt mode control requires --provider vllm')
+    if generates_trace and not thinking_model and supported:
+        raise ValueError(
+            f"{model!r} is a reasoning model: use a runner with --thinking-model and pass it")
+
+
+def require_prefix_continuation(provider: str) -> None:
+    """Open-ended teacher forcing must continue the gold prefix, which needs vLLM."""
+    if provider != "vllm":
+        raise ValueError(
+            f"teacher forcing needs --provider vllm; {provider!r} cannot continue the gold prefix")
+
+
+def reasoning_protocol(model: str) -> str:
+    """Record which explicit request convention the shared client applies."""
+    if is_ministral_reasoning(model):
+        return 'ministral_reference_system_prompt'
+    return 'qwen_enable_thinking' if 'qwen3' in model.lower() else 'standard_instruction'
+
+
+def raw_teacher_force_step(client, model, messages, prefix, top_logprobs, vocab_size=None):
     """One teacher-forced position on a thinking model with thinking off.
 
-    Uses the completions endpoint with an empty think block before ``prefix``.
-    Returns ``(distribution, observed_mass)``.
+    Qwen uses raw ChatML with an empty think block. Ministral instead uses its
+    native chat template and assistant-prefix continuation, without the
+    reasoning system prompt. Returns ``(distribution, observed_mass)``.
     """
+    if is_ministral_reasoning(model):
+        context = list(messages)
+        extra = thinking_kwargs(True, False)['extra_body']
+        if prefix:
+            context.append({'role': 'assistant', 'content': prefix})
+            extra.update(continue_final_message=True, add_generation_prompt=False)
+        response = client.chat.completions.create(model=model, messages=context,
+            temperature=0, max_tokens=1, logprobs=True, top_logprobs=top_logprobs,
+            extra_body=extra)
+        logprobs = response.choices[0].logprobs
+        content = getattr(logprobs, 'content', None)
+        if not content or not content[0].top_logprobs:
+            raise ValueError('empty logprobs')
+        if vocab_size is not None:
+            return measures.topk_distribution(content[0].top_logprobs, vocab_size)
+        dist = {entry.token: math.exp(entry.logprob) for entry in content[0].top_logprobs}
+        return dist, sum(dist.values())
     turns = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
     prompt = f"{turns}<|im_start|>assistant\n{_EMPTY_THINK_BLOCK}{prefix}"
     resp = client.completions.create(
@@ -241,5 +359,10 @@ def raw_teacher_force_step(client, model, messages, prefix, top_logprobs):
     logprobs = resp.choices[0].logprobs
     if not (logprobs and logprobs.top_logprobs):
         raise ValueError("empty logprobs")
+    if vocab_size is not None:
+        from types import SimpleNamespace
+        return measures.topk_distribution([
+            SimpleNamespace(token=token, logprob=lp)
+            for token, lp in logprobs.top_logprobs[0].items()], vocab_size)
     dist = {token: math.exp(lp) for token, lp in logprobs.top_logprobs[0].items()}
     return dist, sum(dist.values())

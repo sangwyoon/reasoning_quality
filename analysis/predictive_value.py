@@ -10,8 +10,9 @@ Design
 * One row per (model, question). Rows with y undefined (items that are not
   correct with the intact trace) are dropped, and the number dropped is
   reported.
-* The split is by question_id: every model's row for a question lands in the
-  same fold. Held-out question ids are written to ``split.json``.
+* The split is by benchmark-qualified question id (``benchmark:question_id``,
+  sorted, unique): every model's row for a question lands in the same fold.
+  Training and held-out question ids are written to ``split.json``.
 * Every predictor is a penalized (L2) logistic regression. Continuous
   features enter through B-spline bases (``SplineTransformer`` with the
   ``n_knots`` / ``degree`` given in the config); the inverse regularization
@@ -19,9 +20,11 @@ Design
   questions only.
 * Baselines: ``B`` (size, trace length, intact/question-only confidence,
   entropy, answer agreement, correctness flags, family, benchmark) and
-  ``B*`` = ``B`` + log P_S(y) + log P_0(y) + their difference + interactions
-  with ``correct_intact``. In ``B*`` the raw log-probabilities from which N is
-  built are already available to the predictor.
+  ``B*`` = ``B`` + log P_S(y) + log P_0(y) + their product + the interaction
+  of each of the two with log model size. In ``B*`` the raw log-probabilities
+  from which N is built are available to the predictor; their difference
+  (which is N) is not a separate column, though an additive model over both can
+  represent it.
 * Gains are differences in mean held-out log loss, in bits per prediction
   (nats / ln 2): dN|R = L(base+R) - L(base+N+R), dR|N = L(base+N) -
   L(base+N+R), plus the marginal and joint gains.
@@ -87,8 +90,8 @@ BASE_SPLINE = ["log_size", "log_trace_len", "p_intact_max", "p_q_max",
                "entropy_intact", "agree_rate"]
 BASE_LINEAR = ["correct_intact", "correct_qonly"]
 BASE_CAT = ["family", "benchmark"]
-STAR_SPLINE = ["logp_gold_intact", "logp_gold_q", "logp_diff"]
-STAR_LINEAR = ["int_logp_gold_intact", "int_logp_gold_q", "int_logp_diff"]
+STAR_SPLINE = ["logp_gold_intact", "logp_gold_q", "logp_gold_product",
+               "logp_gold_intact_x_log_size", "logp_gold_q_x_log_size"]
 
 
 @dataclass(frozen=True)
@@ -105,7 +108,7 @@ class Config:
 
 def _blocks():
     base = (BASE_SPLINE, BASE_LINEAR, BASE_CAT)
-    star = (BASE_SPLINE + STAR_SPLINE, BASE_LINEAR + STAR_LINEAR, BASE_CAT)
+    star = (BASE_SPLINE + STAR_SPLINE, BASE_LINEAR, BASE_CAT)
     return {"B": base, "B*": star}
 
 
@@ -137,7 +140,7 @@ def load_records(path) -> pd.DataFrame:
     if path.suffix == ".parquet":
         return pd.read_parquet(path)
     if path.suffix == ".csv":
-        return pd.read_csv(path)
+        return pd.read_csv(path, dtype={'question_id': str})
     raise ValueError(f"unsupported input extension: {path.suffix}")
 
 
@@ -152,13 +155,12 @@ def prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     feature_cols = [c for c in REQUIRED_COLUMNS if c not in ("y",)]
     data = data.dropna(subset=feature_cols)
     data["y"] = data["y"].astype(int)
-    data["question_id"] = data["question_id"].astype(str)
-    ci = data["correct_intact"].astype(float)
-    data["correct_intact"] = ci
-    data["logp_diff"] = data["logp_gold_intact"] - data["logp_gold_q"]
-    data["int_logp_gold_intact"] = data["logp_gold_intact"] * ci
-    data["int_logp_gold_q"] = data["logp_gold_q"] * ci
-    data["int_logp_diff"] = data["logp_diff"] * ci
+    data["question_id"] = (data["benchmark"].astype(str) + ":"
+                           + data["question_id"].astype(str))
+    data["correct_intact"] = data["correct_intact"].astype(float)
+    data["logp_gold_product"] = data["logp_gold_intact"] * data["logp_gold_q"]
+    for col in ("logp_gold_intact", "logp_gold_q"):
+        data[f"{col}_x_log_size"] = data[col] * data["log_size"]
     data = data.reset_index(drop=True)
     info = {
         "rows_input": int(n_total),
@@ -323,6 +325,17 @@ def refit_summary(data: pd.DataFrame, cfg: Config) -> dict:
     return {"n_splits": cfg.n_splits, "gains_bits": summary}
 
 
+def subset_gains(sub: pd.DataFrame, losses: Mapping[str, np.ndarray], n_boot: int,
+                 rng: np.random.Generator) -> dict:
+    """Held-out counts and gains for the rows of ``sub`` (index = loss position)."""
+    sel = sub.index.to_numpy()
+    return {"test_rows": int(len(sub)),
+            "test_questions": int(sub["question_id"].nunique()),
+            "gains": gains_with_ci(sub["question_id"].to_numpy(),
+                                   {k: v[sel] for k, v in losses.items()},
+                                   n_boot, rng)}
+
+
 def build_report(data: pd.DataFrame, info: dict, cfg: Config,
                  skip_refit: bool = False) -> tuple[dict, dict]:
     split = run_split(data, cfg.seed, cfg)
@@ -330,16 +343,11 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
     rng = np.random.default_rng(cfg.seed + 7919)
     qids = test["question_id"].to_numpy()
 
-    per_family = {}
-    for fam, sub in test.groupby("family"):
-        sel = sub.index.to_numpy()
-        per_family[str(fam)] = {
-            "test_rows": int(len(sub)),
-            "test_questions": int(sub["question_id"].nunique()),
-            "gains": gains_with_ci(sub["question_id"].to_numpy(),
-                                   {k: v[sel] for k, v in losses.items()},
-                                   cfg.n_boot, rng),
-        }
+    per_family = {str(fam): subset_gains(sub, losses, cfg.n_boot, rng)
+                  for fam, sub in test.groupby("family")}
+    per_cell = [{"benchmark": str(bench), "model": str(model),
+                 **subset_gains(sub, losses, cfg.n_boot, rng)}
+                for (bench, model), sub in test.groupby(["benchmark", "model"])]
 
     report = {
         "config": {
@@ -370,6 +378,7 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
             "gains": gains_with_ci(qids, losses, cfg.n_boot, rng),
         },
         "per_family_conditional_on_fitted_predictor": per_family,
+        "per_benchmark_checkpoint_conditional_on_fitted_predictor": per_cell,
     }
     if not skip_refit:
         report["refit_over_random_splits"] = refit_summary(data, cfg)
@@ -414,6 +423,13 @@ def render_markdown(report: dict) -> str:
             L.append(f"| {k} | {g['gain_bits']:.4f} | "
                      f"[{g['ci95'][0]:.4f}, {g['ci95'][1]:.4f}] |")
         L.append("")
+    L += ["## Gains by benchmark and checkpoint (conditional on the fitted predictor)", "",
+          "| benchmark | model | rows | gain | bits/prediction | 95% CI |",
+          "|---|---|---|---|---|---|"]
+    for v in report["per_benchmark_checkpoint_conditional_on_fitted_predictor"]:
+        for k, g in v["gains"].items():
+            L.append(f"| {v['benchmark']} | {v['model']} | {v['test_rows']} | {k} | "
+                     f"{g['gain_bits']:.4f} | [{g['ci95'][0]:.4f}, {g['ci95'][1]:.4f}] |")
     return "\n".join(L) + "\n"
 
 
@@ -421,6 +437,7 @@ def write_outputs(report: dict, split: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "split.json").write_text(json.dumps({
         "seed": report["config"]["seed"], "test_frac": report["config"]["test_frac"],
+        "train_question_ids": split["train_ids"],
         "heldout_question_ids": split["test_ids"]}, indent=2))
     (out / "report.json").write_text(json.dumps(report, indent=2))
     (out / "report.md").write_text(render_markdown(report))

@@ -6,6 +6,7 @@ import pytest
 import measures as M
 
 LABELS = ("A", "B", "C", "D")
+VOCAB = 151936
 
 
 def _items(probs):
@@ -15,16 +16,17 @@ def _items(probs):
 def test_missing_choice_gets_tail_based_probability():
     # A choice absent from the returned top-k receives a nonzero tail-based probability.
     items = _items({"A": 0.55, "B": 0.25, "C": 0.1, "X": 0.0412})
-    dist, info = M.choice_distribution(items, LABELS)
+    dist, info = M.choice_distribution(items, LABELS, VOCAB)
     assert info["n_missing"] == 1
     assert dist["D"] > 0
     nll = M.kl_onehot_choice(dist, "D")
-    assert 2.5 < nll < 5.0
+    fill = (1 - 0.9412) / (VOCAB - 4)
+    assert nll == pytest.approx(-math.log(fill / (0.9 + fill)))
 
 
 def test_choice_dist_sums_to_one_and_info():
     items = _items({"A": 0.6, " B": 0.2, "other": 0.1})
-    dist, info = M.choice_distribution(items, LABELS)
+    dist, info = M.choice_distribution(items, LABELS, VOCAB)
     assert sum(dist.values()) == pytest.approx(1.0)
     assert info["choice_mass_observed"] == pytest.approx(0.8)
     assert info["n_missing"] == 2
@@ -34,21 +36,21 @@ def test_choice_dist_sums_to_one_and_info():
 
 def test_choice_dist_all_observed_no_fill():
     items = _items({"A": 0.4, "B": 0.3, "C": 0.2, "D": 0.1})
-    dist, info = M.choice_distribution(items, LABELS)
+    dist, info = M.choice_distribution(items, LABELS, VOCAB)
     assert info["n_missing"] == 0
     assert dist["A"] == pytest.approx(0.4)
 
 
 def test_choice_dist_duplicate_tokens_summed_and_dot():
     items = _items({"A": 0.3, " A": 0.2, "B.": 0.1})
-    dist, info = M.choice_distribution(items, LABELS)
+    dist, info = M.choice_distribution(items, LABELS, VOCAB)
     assert info["choice_mass_observed"] == pytest.approx(0.6)
     assert dist["A"] > dist["B"]
 
 
 def test_choice_dist_no_valid_choice_raises():
     with pytest.raises(ValueError):
-        M.choice_distribution(_items({"The": 0.9, "I": 0.05}), LABELS)
+        M.choice_distribution(_items({"The": 0.9, "I": 0.05}), LABELS, VOCAB)
 
 
 def test_choice_dist_object_items():
@@ -56,7 +58,7 @@ def test_choice_dist_object_items():
         def __init__(self, token, logprob):
             self.token, self.logprob = token, logprob
 
-    dist, _ = M.choice_distribution([T("A", math.log(0.9)), T("B", math.log(0.1))], ("A", "B"))
+    dist, _ = M.choice_distribution([T("A", math.log(0.9)), T("B", math.log(0.1))], ("A", "B"), VOCAB)
     assert dist["A"] == pytest.approx(0.9)
 
 
@@ -66,9 +68,6 @@ def test_js_choice_zero_and_symmetric():
     assert M.js_choice(p, p) == pytest.approx(0.0, abs=1e-12)
     assert M.js_choice(p, q) == pytest.approx(M.js_choice(q, p))
     assert M.js_choice(p, q) > 0
-
-
-VOCAB = 151936
 
 
 def _acceptance_dists():
@@ -84,10 +83,14 @@ def test_js_open_ended_acceptance_value():
 def test_js_open_ended_exceeds_truncated_sum_and_event_bound():
     dp, mp, dq, mq = _acceptance_dists()
     full = M.js_open_ended(dp, mp, dq, mq, VOCAB)
-    # Without the tail term (n_rest = 0) we recover the old ~0.0340.
-    truncated = M.js_open_ended(dp, mp, dq, mq, 200)
+    # The old helper summed only explicit token terms, omitting the complement.
+    truncated = sum(0.5 * dp[t] * math.log(dp[t] / ((dp[t] + dq[t]) / 2))
+                    + 0.5 * dq[t] * math.log(dq[t] / ((dp[t] + dq[t]) / 2)) for t in dp)
     assert truncated < full
     assert math.sqrt(2 * full) >= 0.4
+    # A full support with total mass < 1 is not a completed distribution.
+    with pytest.raises(ValueError, match="full vocabulary"):
+        M.js_open_ended(dp, mp, dq, mq, 200)
 
 
 def test_js_open_ended_identical_zero_and_symmetric():
@@ -162,15 +165,26 @@ def test_extract_choice_probs_wrapper():
         token = " A"
         top_logprobs = [T(" A", math.log(0.7)), T("B", math.log(0.2))]
 
-    dist, predicted, info = M.extract_choice_probs([First()], LABELS)
+    dist, predicted, info = M.extract_choice_probs([First()], LABELS, VOCAB)
     assert predicted == "A"
     assert sum(dist.values()) == pytest.approx(1.0)
     assert info["n_missing"] == 2
     with pytest.raises(ValueError):
-        M.extract_choice_probs([], LABELS)
+        M.extract_choice_probs([], LABELS, VOCAB)
 
 
 def test_boxed_inside_sentence_extracted_but_not_substring():
     assert M.answers_equivalent("5", "So the result is \\boxed{5}.")
     assert M.answers_equivalent("\\frac{1}{2}", "\\boxed{\\dfrac{1}{2}}")
     assert not M.answers_equivalent("1", "\\boxed{10}")
+
+
+def test_float_rounded_saturated_topk_is_accepted():
+    items = [("A", 0.0), ("B", -14.0), ("C", -15.0), ("D", -16.0)]
+    dist, info = M.choice_distribution(items, "ABCD", 1000)
+    assert math.isclose(sum(dist.values()), 1.0)
+    assert info["tail_mass"] == 0.0
+    explicit, mass = M.topk_distribution(items, 1000)
+    assert M.completed_token_prob(explicit, mass, "E", 1000) == 0.0
+    with pytest.raises(ValueError):
+        M.topk_distribution([("A", 0.0), ("B", -1.0)], 1000)

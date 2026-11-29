@@ -92,8 +92,9 @@ def test_mc_paraphrase_failure_is_error_record(tmp_path, monkeypatch, name, cot,
     assert module.load_completed_ids(out) == set()
 
 
-def test_full_paraphrase_failure_is_error_record_and_success_is_stored(tmp_path):
+def test_full_paraphrase_failure_is_error_record_and_success_is_stored(tmp_path, monkeypatch):
     import run_full_paraphrase_gpqa as R
+    monkeypatch.setattr(R, 'VOCAB_SIZE', 1000)
     out = tmp_path / "f.jsonl"
     evaluate = client(lambda **kw: response("A", MC_TOKENS))
     args = [GPQA_ROW, 0, out, {"reasoning": TRACE}, list("abcd"), "A", "cot", "reasoning"]
@@ -189,3 +190,47 @@ def test_exclusion_manifest_counts_error_records_as_missing(tmp_path):
                    capture_output=True)
     manifest = json.loads((tmp_path / "excluded_questions.json").read_text())
     assert manifest["kl/gpqa/m"]["excluded"] == ["b"]
+
+
+def test_js_cot_direct_uses_the_cot_gold_and_checks_pairing(tmp_path):
+    module = importlib.import_module("run_js_cot_direct")
+    out = tmp_path / "js.jsonl"
+    row = {"problem": "p", "answer": "7"}
+    cot = {"reasoning": "r", "ground_truth": "8"}
+    record = module.process_item(client(_down), row, 0, out, cot)
+    assert record["ground_truth"] == "7"
+    assert "differs" in record["error"]
+    assert json.loads(out.read_text())["error"] == record["error"]
+
+
+def _zero_gold(**kw):
+    resp = response("A", (("B", 0.5), ("C", 0.3), ("D", 0.2)))
+    resp.choices[0].logprobs.content[0].top_logprobs.append(SimpleNamespace(token="A", logprob=-9999.0))
+    return resp
+
+
+@pytest.mark.parametrize("name", MC_KL_RUNNERS)
+def test_mc_kl_metric_failure_is_error_record(tmp_path, monkeypatch, name):
+    module = importlib.import_module(name)
+    monkeypatch.setattr(module, "THINKING_MODEL", False, raising=False)
+    monkeypatch.setattr(module, "VOCAB_SIZE", 1000)
+    out = tmp_path / "kl.jsonl"
+    rec = _kl(module, client(_zero_gold), out, {"reasoning": TRACE})
+    assert "positive" in rec["error"] and rec["kl_oh_cot"] is None
+    assert json.loads(out.read_text())["error"] == rec["error"]
+    assert module.load_completed_ids(out) == set()
+
+
+def test_gpqa_mask_runner_stops_on_cot_record_for_another_prompt(tmp_path, monkeypatch):
+    import measures
+    import run_paraphrase_gpqa as R
+    row = {"Question": "q", "High-level domain": "d", "Correct Answer": "w",
+           "Incorrect Answer 1": "x", "Incorrect Answer 2": "y", "Incorrect Answer 3": "z"}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(R, "create_client", lambda *a: None)
+    monkeypatch.setattr(R, "load_dataset", lambda *a, **k: [row])
+    monkeypatch.setattr(R, "get_cot_source_dir", lambda *a: tmp_path)
+    cot = {"reasoning": TRACE, "prompt_sha256": measures.prompt_sha256("another prompt")}
+    monkeypatch.setattr(R, "load_cot_results", lambda *a: {"gpqa_0": cot})
+    with pytest.raises(ValueError):
+        R.run_paraphrase_experiment("m", 1, paraphrase_mode="mask")

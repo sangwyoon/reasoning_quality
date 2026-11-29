@@ -12,7 +12,8 @@ flagged under two scores:
 * ``logistic``: an L2 logistic regression on the training questions using N,
   R and the same confidence column; risk = predicted probability of y = 1.
 
-The catch rate is the share of held-out y = 1 rows that are flagged. The
+The catch rate (recall) is the share of held-out y = 1 rows that are flagged;
+precision is the share of flagged rows with y = 1. The
 interval for the difference (logistic - confidence) is a percentile cluster
 bootstrap over held-out questions: questions are resampled with replacement
 and the top-k flagging is recomputed inside each replicate. It is conditional
@@ -50,14 +51,22 @@ def n_flagged(n_rows: int, budget: float) -> int:
     return min(n_rows, max(1, int(math.ceil(budget * n_rows))))
 
 
+def top_rows(risk: np.ndarray, budget: float) -> np.ndarray:
+    """Indices of the top ``budget`` fraction by risk."""
+    return np.argsort(-risk, kind="stable")[:n_flagged(len(risk), budget)]
+
+
+def precision(y: np.ndarray, risk: np.ndarray, budget: float) -> float:
+    """Share of the flagged rows with y == 1."""
+    return float(y[top_rows(risk, budget)].mean())
+
+
 def catch_rate(y: np.ndarray, risk: np.ndarray, budget: float) -> float:
     """Share of y == 1 rows among the top ``budget`` fraction by risk."""
     total = y.sum()
     if total == 0:
         return float("nan")
-    k = n_flagged(len(y), budget)
-    top = np.argsort(-risk, kind="stable")[:k]
-    return float(y[top].sum() / total)
+    return float(y[top_rows(risk, budget)].sum() / total)
 
 
 def fit_logistic_risk(train: pd.DataFrame, test: pd.DataFrame, conf_kind: str,
@@ -111,6 +120,8 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
             "budget": float(b), "n_flagged": n_flagged(len(y), b),
             "catch_confidence": c_conf, "catch_logistic": c_log,
             "difference": c_log - c_conf,
+            "precision_confidence": precision(y, risk_conf, b),
+            "precision_logistic": precision(y, risk_log, b),
             "difference_ci": ([float(np.percentile(reps, lo_q)),
                                float(np.percentile(reps, hi_q))]
                               if len(reps) else None)})
@@ -124,17 +135,19 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
 def render_markdown(report: dict) -> str:
     lines = ["# Fixed-budget flagging on held-out questions", "",
              f"Held-out rows {report['heldout_rows']}, y=1 rows "
-             f"{report['heldout_positives']}. Catch rate = share of y=1 rows "
-             f"flagged. The interval is a {report['config']['ci_level']:g}% "
+             f"{report['heldout_positives']}. Catch rate (recall) = share of y=1 "
+             f"rows flagged; precision = share of flagged rows with y=1. The interval is a {report['config']['ci_level']:g}% "
              f"percentile cluster bootstrap over held-out questions for "
              f"(logistic - confidence), conditional on the fitted model.", "",
-             "| budget | flagged rows | catch (confidence) | catch (logistic "
+             "| budget | flagged rows | precision (confidence) | precision "
+             "(logistic N, R, confidence) | catch (confidence) | catch (logistic "
              "N, R, confidence) | difference | interval |",
-             "|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|"]
     for r in report["budgets"]:
         ci = r["difference_ci"]
         ci_s = "NA" if ci is None else f"[{ci[0]:.3f}, {ci[1]:.3f}]"
         lines.append(f"| {r['budget']:.0%} | {r['n_flagged']} | "
+                     f"{r['precision_confidence']:.3f} | {r['precision_logistic']:.3f} | "
                      f"{r['catch_confidence']:.3f} | {r['catch_logistic']:.3f} | "
                      f"{r['difference']:.3f} | {ci_s} |")
     return "\n".join(lines) + "\n"

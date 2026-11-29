@@ -28,4 +28,7 @@ def detokenize(model: str, token_ids: list[int]) -> list[str]:
     """The string of each token id, one request per id."""
     if not token_ids:
         raise ValueError("no token ids to detokenize")
-    return [_post("detokenize", {"model": model, "tokens": [tid]})["prompt"] for tid in token_ids]
+    pieces = [_post("detokenize", {"model": model, "tokens": [tid]})["prompt"] for tid in token_ids]
+    if any("\ufffd" in piece for piece in pieces):
+        raise ValueError("a token splits a character, so the gold prefix cannot be rebuilt as text")
+    return pieces

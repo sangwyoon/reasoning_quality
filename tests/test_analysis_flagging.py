@@ -78,3 +78,19 @@ def test_cli(tmp_path):
     rep = json.loads((out / "flagging.json").read_text())
     assert [b["budget"] for b in rep["budgets"]] == [0.05, 0.10, 0.20]
     assert (out / "flagging.md").exists()
+
+
+def test_precision_is_share_of_flagged_rows_that_fail():
+    y = np.array([1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    risk = np.array([0.9, 0.1, 0.2, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert fl.precision(y, risk, 0.2) == 1.0
+    assert fl.precision(y, risk, 0.4) == 0.5
+
+
+def test_report_gives_precision_and_recall():
+    rep = run(make_records())
+    for r in rep["budgets"]:
+        caught = r["catch_logistic"] * rep["heldout_positives"]
+        assert r["precision_logistic"] == pytest.approx(caught / r["n_flagged"])
+        assert 0 <= r["precision_confidence"] <= 1
+    assert "precision" in fl.render_markdown(rep)

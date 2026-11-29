@@ -19,12 +19,13 @@ from paraphrase import (
     TokenMasker,
     select_steps_to_paraphrase,
 )
-from llm_client import create_client, make_model_tag
+from llm_client import create_client, make_model_tag, check_reasoning_support
 import measures
 
 load_dotenv()
 
 PROVIDER = "openai"
+VOCAB_SIZE = None
 MAX_WORKERS = 128
 LABEL_MAP = {0: "A", 1: "B", 2: "C", 3: "D"}
 PARAPHRASE_MODEL = "gpt-4.1-nano"
@@ -77,7 +78,7 @@ def extract_answer_probs(logprobs_content):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS)
+    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS, VOCAB_SIZE)
 
 
 def load_completed_ids(output_path: Path) -> set:
@@ -143,20 +144,8 @@ def process_paraphrase(client, model, row, idx, output_path, subject,
     if paraphrase_mode == "mask":
         rng = random.Random(f"{seed}_{question_id}_mask_p0")
         masker = TokenMasker(mask_ratio=mask_ratio, rng=rng)
-
-        mask_info = {}
-        new_steps = []
-        total_masked = 0
-        total_tokens = 0
-        for si, step in enumerate(steps):
-            masked_text, num_masked, num_total = masker.mask(step)
-            new_steps.append(masked_text)
-            total_masked += num_masked
-            total_tokens += num_total
-            if num_masked > 0:
-                mask_info[str(si)] = f"{num_masked}/{num_total} tokens masked"
-
-        paraphrased_reasoning = "\n\n".join(new_steps)
+        paraphrased_reasoning, num_masked, num_total = masker.mask(original_reasoning)
+        mask_info = {"trace": f"{num_masked}/{num_total} tokens masked"}
         selected_indices = list(range(len(steps)))
         transformations = mask_info
     else:
@@ -228,6 +217,9 @@ def process_paraphrase(client, model, row, idx, output_path, subject,
         "prob_delta": (None if correct_prob is None or original_correct_prob is None
                        else correct_prob - original_correct_prob),
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
     }
@@ -273,10 +265,12 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
     else:
         output_dir = Path("results") / f"exp3_paraphrase_n{num_paraphrase}_{mtag}"
     output_dir.mkdir(parents=True, exist_ok=True)
+    if paraphrase_mode == "mask":
+        measures.check_mask_ratio(output_dir, mask_ratio)
     measures.write_run_config(
         output_dir, model=model, dataset="mmlu", phase=mode_label, seed=seed,
         mask_ratio=mask_ratio if paraphrase_mode == "mask" else None, n_probes=1,
-        top_logprobs=measures.MC_TOP_LOGPROBS, num_paraphrase=num_paraphrase)
+        top_logprobs=measures.MC_TOP_LOGPROBS, num_paraphrase=num_paraphrase, vocab_size=VOCAB_SIZE)
 
     print("Loading MMLU dataset...")
     dataset = load_dataset("cais/mmlu", "all", split="test")
@@ -310,6 +304,9 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
             if question_id not in cot_map:
                 total_no_cot += 1
                 continue
+            measures.check_pairing(
+                cot_map[question_id], question_id, build_prompt(row, COT_TEMPLATE),
+                LABEL_MAP[row["answer"]])
             pending.append((idx, row, cot_map[question_id]))
 
         if not pending:
@@ -376,7 +373,7 @@ def main():
         "--no-protect-latex",
         action="store_true",
         default=False,
-        help="also mask LaTeX/math (default: LaTeX protected)",
+        help="no effect: every token is eligible for masking",
     )
     parser.add_argument(
         "--provider",
@@ -387,11 +384,20 @@ def main():
     )
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
+    parser.add_argument("--vocab_size", type=int, default=None)
     args = parser.parse_args()
+    if args.mode != "mask":
+        measures.reject_off_protocol(
+            f"--mode {args.mode} (step-level paraphrasing)",
+            "use run_sentence_ablation_all.py; only --mode mask runs here")
     measures.MC_TOP_LOGPROBS = args.top_logprobs
 
     global PROVIDER
     PROVIDER = args.provider
+
+    global VOCAB_SIZE
+    VOCAB_SIZE = measures.resolve_vocab_size(args.model, args.vocab_size)
+    check_reasoning_support(args.model, PROVIDER)
 
     run_paraphrase_experiment(
         model=args.model,
@@ -404,4 +410,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Masking of per-subject MMLU CoT records",
+        "use the kl phase of run_mmlu_full.py or run_mmlu_qwen3.py")
     main()

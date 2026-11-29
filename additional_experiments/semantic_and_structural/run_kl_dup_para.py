@@ -2,8 +2,6 @@
 import sys
 import json
 import math
-import re
-import random
 import argparse
 import threading
 from pathlib import Path
@@ -15,7 +13,7 @@ from tqdm import tqdm
 from llm_client import create_client, make_model_tag
 import measures
 import vllm_server
-from paraphrase import split_reasoning_into_steps
+from paraphrase import split_reasoning_into_steps, duplicate_one_step
 
 load_dotenv()
 
@@ -62,8 +60,7 @@ write_lock = threading.Lock()
 
 
 def extract_boxed_answer(solution: str) -> str:
-    matches = re.findall(r'\\boxed\{([^}]+)\}', solution)
-    return matches[-1] if matches else ""
+    return measures.extract_boxed_answer(solution)
 
 
 def load_data():
@@ -108,21 +105,11 @@ def extract_distribution(logprobs_content):
 
 
 def kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def kl_pq(dist_p, mass_p, dist_q, mass_q):
-    q_def = max(1e-10, 1.0 - mass_q) / max(1, VOCAB_SIZE - len(dist_q))
-    kl = 0.0
-    for tok, pv in dist_p.items():
-        if pv <= 0:
-            continue
-        qv = dist_q.get(tok, q_def)
-        kl += pv * math.log(pv / max(qv, 1e-30))
-    return max(kl, 0.0)
+    return measures.kl_open_ended(dist_p, mass_p, dist_q, mass_q, VOCAB_SIZE)
 
 
 def js_div(dist_p, mass_p, dist_q, mass_q):
@@ -168,15 +155,8 @@ def teacher_force(client, messages, correct_answer):
 
 
 def duplicate_step(reasoning, seed_str):
-    pattern, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
-        return reasoning, -1, len(steps)
-    rng = random.Random(seed_str)
-    idx = rng.randint(0, len(steps) - 1)
-    new_steps = list(steps)
-    new_steps.insert(idx + 1, steps[idx])
-    return "\n\n".join(new_steps), idx, len(steps)
-
+    dup, idx = duplicate_one_step(reasoning, seed_str)
+    return dup, idx, len(split_reasoning_into_steps(reasoning)[1])
 
 def self_paraphrase(client, text):
     resp = client.chat.completions.create(
@@ -228,6 +208,8 @@ def _compute_item(client, row, idx, output_path, cot_rec):
 
     # 1. Duplicate step
     dup_reasoning, dup_idx, n_steps = duplicate_step(reasoning, f"{SEED}_{question_id}")
+    if dup_reasoning is None:
+        return None
 
     # 2. Paraphrase the duplicated reasoning
     dup_para_reasoning = self_paraphrase(client, dup_reasoning)
@@ -369,4 +351,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Paraphrasing a duplicated-step trace",
+        "Dup with masking is the kl phase of the mask-10% runners")
     main()

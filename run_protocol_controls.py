@@ -22,8 +22,8 @@ to other checkpoints (cross-checkpoint trace experiment).
 
 Output (``--out``, JSONL) gets one record per item with a ``conditions`` mapping;
 each condition holds ``dist``, ``logp_gold``, ``info`` (choice_mass_observed,
-n_missing, tail_mass, first_token) and ``error``.  A failed condition has ``error`` set and no
-numbers; necessity values that depend on it are null.  The record-level ``error``
+n_missing, tail_mass, topk_mass, topk_count, first_token) and ``error``.  A failed condition
+has ``error`` set and no numbers; necessity values that depend on it are null.  The record-level ``error``
 is null only when every condition succeeded; resume re-runs only items whose
 record has a non-null error or is missing.  ``run_config.json`` is written next to
 the output.
@@ -78,7 +78,8 @@ def condition_messages(item: Dict[str, Any], seed: int, placeholder: str) -> Dic
 
 
 def query_condition(client: Any, model: str, messages: List[Dict[str, str]],
-                    labels: Sequence[str], top_logprobs: int, gold: str) -> Dict[str, Any]:
+                    labels: Sequence[str], top_logprobs: int, gold: str,
+                    vocab_size: int) -> Dict[str, Any]:
     """One single-token call; returns a condition record (error set on failure)."""
     try:
         resp = client.chat.completions.create(
@@ -87,7 +88,7 @@ def query_condition(client: Any, model: str, messages: List[Dict[str, str]],
         content = resp.choices[0].logprobs.content if resp.choices[0].logprobs else None
         if not content:
             raise ValueError("empty logprobs content")
-        dist, predicted, info = measures.extract_choice_probs(content, labels)
+        dist, predicted, info = measures.extract_choice_probs(content, labels, vocab_size)
         return {"dist": dist, "predicted": predicted, "info": info,
                 "logp_gold": -measures.kl_onehot_choice(dist, gold), "error": None}
     except Exception as e:  # recorded, never replaced by a value
@@ -96,7 +97,7 @@ def query_condition(client: Any, model: str, messages: List[Dict[str, str]],
 
 
 def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
-                 top_logprobs: int, placeholder: str) -> Dict[str, Any]:
+                 top_logprobs: int, placeholder: str, vocab_size: int) -> Dict[str, Any]:
     """Compute every condition and the necessity values for one item."""
     qid = item["question_id"]
     labels = tuple(item.get("labels") or DEFAULT_LABELS)
@@ -112,7 +113,8 @@ def process_item(client: Any, model: str, item: Dict[str, Any], seed: int,
 
     messages = condition_messages(item, seed, placeholder)
     for name, msgs in messages.items():
-        record["conditions"][name] = query_condition(client, model, msgs, labels, top_logprobs, gold)
+        record["conditions"][name] = query_condition(
+            client, model, msgs, labels, top_logprobs, gold, vocab_size)
 
     trace_lp = record["conditions"]["trace"]["logp_gold"]
     for name in BASELINES:
@@ -156,14 +158,16 @@ def load_items(path: Path) -> List[Dict[str, Any]]:
 
 def run(client: Any, model: str, items: Sequence[Dict[str, Any]], out_path: Path,
         seed: int = 42, top_logprobs: int = measures.MC_TOP_LOGPROBS,
-        workers: int = 8, placeholder: str = "") -> List[Dict[str, Any]]:
+        workers: int = 8, placeholder: str = "",
+        vocab_size: Optional[int] = None) -> List[Dict[str, Any]]:
     """Process pending items, append records to ``out_path``, return the new records."""
+    vocab_size = measures.resolve_vocab_size(model, vocab_size)
     completed = load_completed_ids(out_path)
     pending = [it for it in items if it["question_id"] not in completed]
     results: List[Dict[str, Any]] = []
 
     def work(it: Dict[str, Any]) -> Dict[str, Any]:
-        rec = process_item(client, model, it, seed, top_logprobs, placeholder)
+        rec = process_item(client, model, it, seed, top_logprobs, placeholder, vocab_size)
         with write_lock:
             with open(out_path, "a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -187,9 +191,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--placeholder", default="",
                    help="assistant-turn text of the matched_template condition")
+    p.add_argument("--vocab_size", type=int, default=None)
     args = p.parse_args(argv)
+    vocab_size = measures.resolve_vocab_size(args.model, args.vocab_size)
 
-    from llm_client import create_client
+    from llm_client import check_reasoning_support, create_client
+    check_reasoning_support(args.model, args.provider, generates_trace=False)
     client = create_client(args.provider)
     items = load_items(Path(args.items))
     out_path = Path(args.out)
@@ -197,9 +204,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     measures.write_run_config(
         out_path, model=args.model, provider=args.provider, items=args.items,
         n_items=len(items), seed=args.seed, top_logprobs=args.top_logprobs,
-        placeholder=args.placeholder, conditions=["trace", *BASELINES])
+        placeholder=args.placeholder, conditions=["trace", *BASELINES], vocab_size=vocab_size)
     new = run(client, args.model, items, out_path, args.seed, args.top_logprobs,
-              args.workers, args.placeholder)
+              args.workers, args.placeholder, vocab_size)
     n_err = sum(1 for r in new if r["error"] is not None)
     print(f"processed {len(new)} items ({n_err} with errors) -> {out_path}")
 

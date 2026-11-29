@@ -5,7 +5,15 @@ one row per (model, benchmark, question) except ``retained_mass`` (one row per
 item and condition). Records with an ``error`` are not used; for a question
 stored more than once the last error-free record counts.
 
-Column definitions (``tag`` = model name as used in the output directory):
+``table4`` and ``scale_fits`` (``tag`` = model name as used in the output
+directory) use only the direct run and the mask-10% run:
+
+* ``necessity``: ``-kl_oh_cot`` of the mask-10% run (gold log-probability with
+  the intact trace) minus the gold log-probability of the direct run;
+* ``robustness``: ``-js_cot_cotm`` of the mask-10% run;
+* ``subtask``: the field of the CoT record named by ``--subtask-field``.
+
+Column definitions of ``predictive_value`` and ``flagging``:
 
 * intact condition: the unedited baseline of the sentence ablation run of
   ``--validation-draw`` (``p_intact_max``, ``entropy_intact`` in nats,
@@ -16,16 +24,18 @@ Column definitions (``tag`` = model name as used in the output directory):
   benchmarks both are per-token means from teacher forcing;
 * ``y``: for items correct with the intact trace, 1 if the meaning-breaking
   edit of ``--validation-draw`` gives a wrong answer; empty otherwise;
-* ``R`` (``robustness``): chosen by ``--robustness``: ``mask10`` is
-  ``js_cot_cotm`` of the mask-10% run; ``para``/``neg``/``del``/``mask`` is
-  ``js_<name>`` of the sentence ablation run of ``--robustness-draw``, which
-  must differ from the validation draw;
+* ``R`` (``robustness``): ``-JS``, so higher means more robust; the JS is chosen
+  by ``--robustness``: ``mask10`` is ``js_cot_cotm`` of the mask-10% run;
+  ``para``/``neg``/``del``/``mask`` is ``js_<name>`` of the sentence ablation run
+  of ``--robustness-draw``, which must differ from the validation draw;
 * ``log_trace_len``: natural log of the trace's whitespace-token count;
 * ``family``, ``scale_b`` (billions of parameters) and ``log_size``
   (natural log of ``scale_b``): from ``--models``;
-* ``agree_rate``: not defined by the runners; read from ``--agree-rate``
-  (columns ``model, benchmark, question_id, agree_rate``);
-* ``subtask``: the field of the CoT record named by ``--subtask-field``.
+* ``agree_rate``: share of the mask probes of the mask-10% run whose predicted
+  label equals the intact-trace prediction of that run (with ``--n_probes 1``,
+  the runner default, 0 or 1). ``--agree-rate`` supplies a legacy table instead:
+  every row then comes from that table, the recorded values are not read, and a
+  row without a value there is an error.
 
 ``predictive_value`` and ``flagging`` cover multiple-choice benchmarks only:
 ``p_intact_max``, ``entropy_intact``, ``p_q_max`` and ``correct_qonly`` are not
@@ -105,13 +115,18 @@ def question_only(results: Path, benchmark: str, tag: str) -> dict:
     } for q, r in records.items()}
 
 
+def negate(value):
+    return None if value is None else -value
+
+
 def robustness_values(results: Path, benchmark: str, tag: str, args) -> dict:
-    """question_id -> (R, selected sentence indices or None)."""
+    """question_id -> (R = -JS, selected sentence indices or None)."""
     if args.robustness == "mask10":
         records, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
-        return {q: (r["js_cot_cotm"], None) for q, r in records.items()}
+        return {q: (negate(r["js_cot_cotm"]), None) for q, r in records.items()}
     records, _ = read_records(ablation_dir(results, benchmark, tag, args.robustness_draw))
-    return {q: (r[f"js_{args.robustness}"], r["sel_indices"]) for q, r in records.items()}
+    return {q: (negate(r[f"js_{args.robustness}"]), r["sel_indices"])
+            for q, r in records.items()}
 
 
 def intact_columns(record: dict, benchmark: str) -> dict:
@@ -137,6 +152,9 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> li
         ablation_dir(results, benchmark, tag, args.validation_draw))
     direct = question_only(results, benchmark, tag)
     robust = robustness_values(results, benchmark, tag, args)
+    probes = {}
+    if not args.agree_rate:
+        probes, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
     rows, same_indices = [], 0
     for qid, record in validation.items():
         q = dict(direct.get(qid, {}))
@@ -152,6 +170,12 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> li
                "log_size": math.log(float(meta["size_b"])), "R": r_value,
                "same_selection": same,
                **intact_columns(record, benchmark), **q}
+        if not args.agree_rate:
+            probe_record = probes.get(qid, {})
+            if "agree_rate" not in probe_record:
+                raise SystemExit(f"{model} {benchmark} {qid}: mask probes lack agree_rate; "
+                                 "rerun masking with --n_probes or supply a legacy --agree-rate table")
+            row["agree_rate"] = probe_record["agree_rate"]
         row["N"] = (row["logp_gold_intact"] - row["logp_gold_q"]
                     if "logp_gold_q" in row else None)
         rows.append(row)
@@ -159,6 +183,29 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> li
           f"{sum(q not in direct for q in validation)} without direct run; "
           f"{sum(q not in robust for q in validation)} without R; "
           f"{same_indices} where both draws selected the same sentences (R left empty in predictive tables)", file=sys.stderr)
+    return rows
+
+
+def scale_rows(results: Path, model: str, meta: dict, benchmark: str) -> list:
+    """One row per question with an error-free mask-10% record."""
+    tag = make_model_tag(model)
+    masked, failed = read_records(results / f"kl_mask10_{benchmark}_{tag}")
+    direct = question_only(results, benchmark, tag)
+    rows = []
+    for qid, record in masked.items():
+        q = direct.get(qid, {})
+        if "ground_truth" in q and q["ground_truth"] != record["ground_truth"]:
+            raise SystemExit(f"{model} {benchmark} {qid}: direct and mask-10% runs "
+                             "have different ground truth")
+        rows.append({
+            "question_id": qid, "model": model, "family": meta["family"],
+            "benchmark": benchmark, "scale_b": float(meta["size_b"]),
+            "necessity": (-record["kl_oh_cot"] - q["logp_gold_q"] if q else None),
+            "robustness": negate(record["js_cot_cotm"]),
+        })
+    print(f"{model} {benchmark} (scale): {len(rows)} items; {len(failed)} with only error "
+          f"records; {sum(q not in direct for q in masked)} without direct run",
+          file=sys.stderr)
     return rows
 
 
@@ -205,7 +252,7 @@ def add_agree_rate(frame: pd.DataFrame, path: str) -> pd.DataFrame:
 def _mass_rows(record: dict, prefix: str) -> list:
     """(condition, choice_mass_observed, tail_mass, n_choices_missing) of one record."""
     found = {}
-    for column in ("choice_mass_observed", "tail_mass", "n_choices_missing"):
+    for column in ("choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing"):
         for key, value in record.items():
             if key == column and isinstance(value, dict):
                 for name, v in value.items():
@@ -240,23 +287,22 @@ def mass_table(results: Path, models: dict, benchmarks: list) -> pd.DataFrame:
                     for row in _mass_rows(record, prefix):
                         if sep:
                             row["condition"] += f"_draw{draw}"
-                        rows.append({"model": model, "benchmark": benchmark,
-                                     "question_id": qid, **row})
+                        rows.append({"model": model, "family": models[model]["family"],
+                                     "benchmark": benchmark, "question_id": qid, **row})
     if not rows:
         raise SystemExit(f"no retained-mass fields found under {results}")
-    columns = ["model", "benchmark", "condition", "question_id",
-               "choice_mass_observed", "tail_mass", "n_choices_missing"]
+    columns = ["model", "family", "benchmark", "condition", "question_id",
+               "choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing"]
     return pd.DataFrame(rows).reindex(columns=columns)
 
 
 def check_arguments(args) -> dict:
     """Fail before reading anything when a needed definition was not given."""
-    features = [t for t in args.tables if t != "retained_mass"]
     confidence = [t for t in args.tables if t in CONFIDENCE_TABLES]
     fields = parse_subtask_fields(args.subtask_field)
-    if features:
+    if confidence:
         if args.validation_draw is None or args.robustness is None:
-            raise SystemExit(f"{features} need --validation-draw and --robustness")
+            raise SystemExit(f"{confidence} need --validation-draw and --robustness")
         if args.robustness != "mask10":
             if args.robustness_draw is None:
                 raise SystemExit(f"--robustness {args.robustness} needs --robustness-draw")
@@ -268,9 +314,6 @@ def check_arguments(args) -> dict:
         if open_ended:
             raise SystemExit(f"{confidence}: p_intact_max, entropy_intact, p_q_max and "
                              f"correct_qonly are not defined for {open_ended}")
-        if not args.agree_rate:
-            raise SystemExit(f"{confidence} need agree_rate, which the runners do not "
-                             "define; pass --agree-rate")
     if any(t in SCALE_TABLES for t in args.tables):
         missing = [b for b in args.benchmarks if b not in fields]
         if missing:
@@ -284,21 +327,23 @@ def build_tables(args) -> dict:
     tables = {}
     if "retained_mass" in args.tables:
         tables["retained_mass"] = mass_table(results, models, args.benchmarks)
-    wanted = [t for t in args.tables if t != "retained_mass"]
-    if not wanted:
-        return tables
-    frame = pd.DataFrame([row for model, meta in models.items() for benchmark in args.benchmarks
-                          for row in item_rows(results, model, meta, benchmark, args)])
-    if any(t in CONFIDENCE_TABLES for t in wanted):
-        records = add_agree_rate(frame, args.agree_rate)
+    cells = [(model, meta, benchmark) for model, meta in models.items()
+             for benchmark in args.benchmarks]
+    confidence = [t for t in args.tables if t in CONFIDENCE_TABLES]
+    if confidence:
+        frame = pd.DataFrame([row for cell in cells for row in item_rows(results, *cell, args)])
+        records = add_agree_rate(frame, args.agree_rate) if args.agree_rate else frame
         records.loc[records["same_selection"], "R"] = float("nan")
         records = records.reindex(columns=list(pv.REQUIRED_COLUMNS))
-        tables.update({t: records for t in wanted if t in CONFIDENCE_TABLES})
-    if any(t in SCALE_TABLES for t in wanted):
-        long = add_subtasks(frame, results, fields).rename(
-            columns={"N": "necessity", "R": "robustness"})
-        long = long.reindex(columns=list(table4.REQUIRED))
-        tables.update({t: long for t in wanted if t in SCALE_TABLES})
+        tables.update({t: records for t in confidence})
+    scale = [t for t in args.tables if t in SCALE_TABLES]
+    if scale:
+        if args.robustness not in (None, "mask10"):
+            print(f"{scale}: robustness is from the mask-10% run; --robustness "
+                  f"{args.robustness} does not apply", file=sys.stderr)
+        frame = pd.DataFrame([row for cell in cells for row in scale_rows(results, *cell)])
+        long = add_subtasks(frame, results, fields).reindex(columns=list(table4.REQUIRED))
+        tables.update({t: long for t in scale})
     return tables
 
 
@@ -313,7 +358,7 @@ def parse_args(argv=None):
     p.add_argument("--validation-draw", type=int, default=None,
                    help="sentence ablation draw that gives the intact baseline and y")
     p.add_argument("--robustness", choices=ROBUSTNESS, default=None,
-                   help="which perturbation's JS is R")
+                   help="which perturbation's JS gives R = -JS (predictive tables)")
     p.add_argument("--robustness-draw", type=int, default=None,
                    help="sentence ablation draw used for R (not for mask10)")
     p.add_argument("--agree-rate", default=None,

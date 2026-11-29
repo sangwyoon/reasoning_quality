@@ -14,13 +14,14 @@ from dotenv import load_dotenv
 from datasets import load_dataset
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag
+from llm_client import create_client, make_model_tag, check_reasoning_support
 
 import measures
 
 load_dotenv()
 
 MODEL = "gpt-4.1-nano"
+VOCAB_SIZE = None
 PROVIDER = "openai"
 MAX_WORKERS = 32
 HF_TOKEN = None
@@ -76,7 +77,7 @@ def extract_answer_probs(logprobs_content):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS)
+    return measures.extract_choice_probs(logprobs_content, ANSWER_LABELS, VOCAB_SIZE)
 
 
 def load_completed_ids(output_path: Path) -> set:
@@ -146,6 +147,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
 
     record = {
         "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(prompt),
         "domain": row.get("High-level domain", ""),
         "subdomain": row.get("Subdomain", ""),
         "ground_truth": ground_truth,
@@ -154,6 +156,9 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
         "reasoning": reasoning,
@@ -202,6 +207,9 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
     }
@@ -222,7 +230,7 @@ def run_experiment(exp_name):
     output_path = output_dir / "gpqa.jsonl"
     measures.write_run_config(
         output_path, model=MODEL, dataset="gpqa", phase=exp_name, seed=42,
-        mask_ratio=None, n_probes=None, top_logprobs=measures.MC_TOP_LOGPROBS)
+        mask_ratio=None, n_probes=None, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
 
     print("Loading GPQA dataset...")
     dataset = load_dataset("Idavidrein/gpqa", "gpqa_main", split="train",
@@ -278,6 +286,7 @@ def main():
     parser.add_argument("--hf_token", type=str, default=None)
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
+    parser.add_argument("--vocab_size", type=int, default=None)
     args = parser.parse_args()
     measures.MC_TOP_LOGPROBS = args.top_logprobs
 
@@ -292,6 +301,9 @@ def main():
 
     global HF_TOKEN
     HF_TOKEN = args.hf_token or os.environ.get("HF_TOKEN", None)
+    global VOCAB_SIZE
+    VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER)
 
     experiments = []
     if args.exp in ("cot", "both"):

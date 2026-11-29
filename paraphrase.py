@@ -81,28 +81,28 @@ def split_reasoning_into_steps(reasoning: str):
     text = reasoning.strip()
 
     # Pattern 1: **Step N** headers
-    step_header_pattern = r'(?=(?:^|\n)(?:#{1,4}\s*)?(?:\*\*)?Step\s+\d+)'
+    step_header_pattern = r'(?=(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*)?Step[ \t]+\d+)'
     parts = re.split(step_header_pattern, text, flags=re.IGNORECASE)
     parts = [p.strip() for p in parts if p.strip()]
-    if len(parts) >= 3:
+    if len(parts) >= 2:
         return ("step_header", parts)
 
     # Pattern 2: Numbered lists
-    numbered_pattern = r'(?=(?:^|\n)\d+\.\s)'
+    numbered_pattern = r'(?=(?:^|\n)[ \t]*\d+\.[ \t]+)'
     parts = re.split(numbered_pattern, text)
     parts = [p.strip() for p in parts if p.strip()]
-    if len(parts) >= 3:
+    if len(parts) >= 2:
         return ("numbered", parts)
 
     # Pattern 3: Statement/option analysis
-    statement_pattern = r'(?=(?:^|\n)(?:#{1,4}\s*)?(?:\*\*)?(?:Statement|Option)\s+\d+)'
+    statement_pattern = r'(?=(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*)?(?:Statement|Option)[ \t]+\d+)'
     parts = re.split(statement_pattern, text, flags=re.IGNORECASE)
     parts = [p.strip() for p in parts if p.strip()]
-    if len(parts) >= 3:
+    if len(parts) >= 2:
         return ("statement", parts)
 
     # Pattern 4: Paragraph breaks (\n\n)
-    parts = re.split(r'\n{2,}', text)
+    parts = re.split(r'\r?\n[ \t]*(?:\r?\n)+', text)
     parts = [p.strip() for p in parts if p.strip()]
     if len(parts) >= 2:
         return ("paragraph", parts)
@@ -111,20 +111,63 @@ def split_reasoning_into_steps(reasoning: str):
     return ("single", [text])
 
 
+def step_spans(reasoning: str):
+    """Character spans in the raw trace of the steps of ``split_reasoning_into_steps``."""
+    spans, end = [], 0
+    for step in split_reasoning_into_steps(reasoning)[1]:
+        if step:
+            start = reasoning.index(step, end)
+            end = start + len(step)
+            spans.append((start, end))
+    return spans
+
+
+def duplicate_one_step(reasoning: str, seed_str):
+    """Duplicate one uniformly chosen step in place (Dup condition).
+
+    The copy is joined by the separator next to the step; the rest of the raw
+    trace is unchanged.
+
+    Returns:
+        (reasoning_with_copy, duplicated_index); ``(None, -1)`` if the trace has no step.
+    """
+    spans = step_spans(reasoning)
+    if not spans:
+        return None, -1
+    idx = random.Random(seed_str).randint(0, len(spans) - 1)
+    start, end = spans[idx]
+    if idx + 1 < len(spans):
+        separator = reasoning[end:spans[idx + 1][0]]
+    elif idx:
+        separator = reasoning[spans[idx - 1][1]:start]
+    else:
+        separator = "\n\n"
+    return reasoning[:end] + separator + reasoning[start:end] + reasoning[end:], idx
+
+
 def remove_one_step(reasoning: str, seed_str):
     """Remove one uniformly chosen step (step-removal condition, SM).
 
-    Steps come from ``split_reasoning_into_steps`` and are rejoined with a blank line.
+    The step and one adjacent separator are cut from the raw trace; the rest is
+    unchanged.
 
     Returns:
-        (reasoning_without_step, removed_index); ``(None, -1)`` if the trace has
-        fewer than 2 steps (the condition is not defined for that item).
+        (reasoning_without_step, removed_index); ``(None, -1)`` only if the trace
+        has no step. Removing a single-step trace leaves its surrounding
+        whitespace, with no reasoning content; the item is not excluded.
     """
-    _, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
+    spans = step_spans(reasoning)
+    if not spans:
         return None, -1
-    idx = random.Random(seed_str).randint(0, len(steps) - 1)
-    return "\n\n".join(steps[:idx] + steps[idx + 1:]), idx
+    idx = random.Random(seed_str).randint(0, len(spans) - 1)
+    if len(spans) == 1:
+        start, end = spans[0]
+        return reasoning[:start] + reasoning[end:], idx
+    if idx + 1 < len(spans):
+        start, end = spans[idx][0], spans[idx + 1][0]
+    else:
+        start, end = spans[idx - 1][1], spans[idx][1]
+    return reasoning[:start] + reasoning[end:], idx
 
 
 # ---------------------------------------------------------------------------

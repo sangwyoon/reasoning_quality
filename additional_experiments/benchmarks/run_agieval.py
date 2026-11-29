@@ -11,18 +11,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS
-from paraphrase import split_reasoning_into_steps, TokenMasker, remove_one_step
+from llm_client import create_client, make_model_tag, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
 
 import measures
 
 load_dotenv()
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+VOCAB_SIZE = None
 PROVIDER = "vllm"
 MAX_WORKERS = 8
 SEED = 42
 MASK_RATIO = 0.1
+N_PROBES = 1
 THINKING_MODEL = False
 DATA_PATH = "data/agieval_english.jsonl"
 ALL_LETTERS = "ABCDE"
@@ -77,7 +79,7 @@ def extract_choice_dist(logprobs_content, letters):
 
     Choices missing from the top-k get a tail-mass fill (see measures.py).
     """
-    return measures.extract_choice_probs(logprobs_content, letters)
+    return measures.extract_choice_probs(logprobs_content, letters, VOCAB_SIZE)
 
 
 def kl_onehot(correct_token, dist):
@@ -125,7 +127,7 @@ def process_cot(client, row, output_path):
             **thinking_kwargs(THINKING_MODEL, True))
         reasoning = resp1.choices[0].message.content
         if THINKING_MODEL:
-            reasoning = extract_think_block(reasoning)
+            reasoning = thinking_trace(resp1.choices[0])
 
         resp2 = client.chat.completions.create(
             model=MODEL, messages=[
@@ -146,6 +148,7 @@ def process_cot(client, row, output_path):
 
     record = {
         "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(prompt),
         "task": row["task"],
         "ground_truth": ground_truth,
         "predicted": predicted,
@@ -153,6 +156,9 @@ def process_cot(client, row, output_path):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
         "reasoning": reasoning,
@@ -195,6 +201,9 @@ def process_direct(client, row, output_path):
         "correct_token_prob": correct_prob,
         "top_probs": probs,
         "choice_mass_observed": mc_info.get("choice_mass_observed"),
+        "tail_mass": mc_info.get("tail_mass"),
+        "topk_mass": mc_info.get("topk_mass"),
+        "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
     }
@@ -214,25 +223,15 @@ def apply_mask10(text, seed_str, probe_id=0):
     return masked
 
 
-def duplicate_step(reasoning, seed_str):
-    _, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
-        return reasoning, -1
-    rng = random.Random(seed_str)
-    idx = rng.randint(0, len(steps) - 1)
-    new_steps = list(steps)
-    new_steps.insert(idx + 1, steps[idx])
-    return "\n\n".join(new_steps), idx
-
-
 KL_METRIC_KEYS = ("is_cot_correct", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "kl_oh_dup",
-                  "kl_oh_dup_m", "js_dup_dupm", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm")
+                  "kl_oh_dup_m", "js_dup_dupm", "kl_oh_sm", "kl_oh_sm_m", "js_sm_smm",
+                  "predicted_intact", "predicted_probes", "agree_rate")
 
 
-def write_error_record(output_path, question_id, ground_truth, condition):
-    """Store a record with ``error`` and empty metrics for an item whose request failed."""
+def write_error_record(output_path, question_id, ground_truth, condition, error=None):
+    """Store a record with ``error`` and empty metrics for an item whose request or metrics failed."""
     record = {"question_id": question_id, "ground_truth": ground_truth,
-              "error": f"answer distribution failed for condition {condition!r}"}
+              "error": error or f"answer distribution failed for condition {condition!r}"}
     record.update({k: None for k in KL_METRIC_KEYS})
     with write_lock:
         with open(output_path, "a") as f:
@@ -250,8 +249,8 @@ def get_answer_dist(client, row, reasoning_text, letters):
                 {"role": "assistant", "content": reasoning_text},
                 {"role": "user", "content": followup},
             ], temperature=0, max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS)
-        probs, _, info = extract_choice_dist(resp.choices[0].logprobs.content, letters)
-        return probs, info
+        probs, predicted, info = extract_choice_dist(resp.choices[0].logprobs.content, letters)
+        return probs, {**info, "predicted": predicted}
     except Exception as e:
         print(f"[ERROR] {row['question_id']}: get_answer_dist failed: {e}", file=sys.stderr)
         return None
@@ -273,8 +272,9 @@ def process_kl(client, row, output_path, cot_rec):
 
     conditions = {
         "cot": (cot_orig, apply_mask10(cot_orig, f"m10_{seed_base}_cot")),
-        "dup": (dup_orig, apply_mask10(dup_orig, f"m10_{seed_base}_dup")),
     }
+    if dup_orig is not None:
+        conditions["dup"] = (dup_orig, apply_mask10(dup_orig, f"m10_{seed_base}_dup"))
     if sm_orig is not None:
         conditions["sm"] = (sm_orig, apply_mask10(sm_orig, f"m10_{seed_base}_sm"))
 
@@ -288,6 +288,15 @@ def process_kl(client, row, output_path, cot_rec):
         dists[name] = (r_o[0], r_m[0])
         infos[name] = (r_o[1], r_m[1])
 
+    probes = {name: [(dists[name][1], infos[name][1])] for name in dists}
+    for name in dists:
+        for probe in range(1, N_PROBES):
+            masked = apply_mask10(conditions[name][0], f"m10_{seed_base}_{name}", probe)
+            result = get_answer_dist(client, row, masked, letters)
+            if result is None:
+                return write_error_record(output_path, question_id, ground_truth, name)
+            probes[name].append(result)
+
     record = {
         "question_id": question_id,
         "task": row["task"],
@@ -295,20 +304,39 @@ def process_kl(client, row, output_path, cot_rec):
         "is_cot_correct": cot_rec.get("predicted") == ground_truth,
         "dup_step_idx": dup_idx,
         "sm_step_idx": sm_idx,
+        **measures.probe_agreement(
+            infos["cot"][0]["predicted"], [info["predicted"] for _, info in probes["cot"]]),
     }
-    for name in ("cot", "dup", "sm"):
-        if name not in dists:
-            record[f"kl_oh_{name}"] = record[f"kl_oh_{name}_m"] = record[f"js_{name}_{name}m"] = None
-            continue
-        d_o, d_m = dists[name]
-        record[f"kl_oh_{name}"] = kl_onehot(ground_truth, d_o)
-        record[f"kl_oh_{name}_m"] = kl_onehot(ground_truth, d_m)
-        record[f"js_{name}_{name}m"] = js_div(d_o, d_m, letters)
-        i_o, i_m = infos[name]
-        record[f"choice_mass_observed_{name}"] = i_o["choice_mass_observed"]
-        record[f"choice_mass_observed_{name}_m"] = i_m["choice_mass_observed"]
-        record[f"n_choices_missing_{name}"] = i_o["n_missing"]
-        record[f"n_choices_missing_{name}_m"] = i_m["n_missing"]
+    record["answer_distributions"] = {name: pair[0] for name, pair in dists.items()}
+    for name, values in probes.items():
+        for key, (dist, info) in zip(measures.probe_keys(f"{name}_m", N_PROBES), values):
+            record["answer_distributions"][key] = dist
+            for field in ("tail_mass", "topk_mass", "topk_count"):
+                record[f"{field}_{key}"] = info[field]
+    try:
+        for name in ("cot", "dup", "sm"):
+            if name not in dists:
+                record[f"kl_oh_{name}"] = record[f"kl_oh_{name}_m"] = record[f"js_{name}_{name}m"] = None
+                continue
+            d_o = dists[name][0]
+            masked = [dist for dist, _ in probes[name]]
+            record[f"kl_oh_{name}"] = kl_onehot(ground_truth, d_o)
+            record[f"kl_oh_{name}_m"] = sum(kl_onehot(ground_truth, d) for d in masked) / len(masked)
+            record[f"js_{name}_{name}m"] = sum(js_div(d_o, d, letters) for d in masked) / len(masked)
+            i_o, i_m = infos[name]
+            record[f"choice_mass_observed_{name}"] = i_o["choice_mass_observed"]
+            record[f"tail_mass_{name}"] = i_o["tail_mass"]
+            record[f"topk_mass_{name}"] = i_o["topk_mass"]
+            record[f"topk_count_{name}"] = i_o["topk_count"]
+            record[f"choice_mass_observed_{name}_m"] = i_m["choice_mass_observed"]
+            record[f"tail_mass_{name}_m"] = i_m["tail_mass"]
+            record[f"topk_mass_{name}_m"] = i_m["topk_mass"]
+            record[f"topk_count_{name}_m"] = i_m["topk_count"]
+            record[f"n_choices_missing_{name}"] = i_o["n_missing"]
+            record[f"n_choices_missing_{name}_m"] = i_m["n_missing"]
+    except Exception as e:
+        print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
+        return write_error_record(output_path, question_id, ground_truth, None, str(e))
 
     with write_lock:
         with open(output_path, "a") as f:
@@ -327,7 +355,14 @@ def main():
     parser.add_argument("--thinking-model", action="store_true",
                         help="Thinking model: thinking on for CoT, off for all other requests")
     parser.add_argument("--mask_ratio", type=float, default=0.1)
+    parser.add_argument("--vocab_size", type=int, default=None)
+    parser.add_argument("--n_probes", type=int, default=1,
+                        help="mask probes per trace in the KL phase")
     args = parser.parse_args()
+    if args.n_probes < 1:
+        parser.error("--n_probes must be at least 1")
+    global N_PROBES
+    N_PROBES = args.n_probes
     global THINKING_MODEL
     THINKING_MODEL = args.thinking_model
     global MASK_RATIO
@@ -342,6 +377,9 @@ def main():
     if args.workers:
         global MAX_WORKERS
         MAX_WORKERS = args.workers
+    global VOCAB_SIZE
+    VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
 
     model_tag = make_model_tag(MODEL)
     client = create_client(PROVIDER)
@@ -355,7 +393,7 @@ def main():
         out_path = out_dir / "agieval.jsonl"
         measures.write_run_config(
             out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="agieval_en", phase="cot", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(out_path)
         pending = [r for r in data if r["question_id"] not in completed]
         print(f"Phase 1: CoT (pending: {len(pending)})")
@@ -372,7 +410,7 @@ def main():
         out_path = out_dir / "agieval.jsonl"
         measures.write_run_config(
             out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="agieval_en", phase="direct", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(out_path)
         pending = [r for r in data if r["question_id"] not in completed]
         print(f"Phase 1b: Direct (pending: {len(pending)})")
@@ -397,9 +435,10 @@ def main():
         out_dir = Path("results") / f"kl_mask10_agie_{model_tag}"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / "kl_mask10.jsonl"
+        measures.check_mask_ratio(out_path.parent, MASK_RATIO, N_PROBES)
         measures.write_run_config(
             out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="agieval_en", phase="kl", seed=SEED,
-            mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=measures.MC_TOP_LOGPROBS)
+            mask_ratio=MASK_RATIO, n_probes=N_PROBES, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(out_path)
         pending = [(r, cot_map[r["question_id"]]) for r in data
                    if r["question_id"] not in completed and r["question_id"] in cot_map]

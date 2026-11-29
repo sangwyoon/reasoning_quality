@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from paraphrase import TokenMasker, remove_one_step, split_reasoning_into_steps
+from paraphrase import TokenMasker, remove_one_step, split_reasoning_into_steps, step_spans, duplicate_one_step
 
 TEXT = "Step 1: A is wrong.\n\nStep 2:  compute $x^2 + 1$ and B.\tDone"
 
@@ -104,6 +104,31 @@ def test_remove_one_step_reproducible_and_varies():
     assert len({remove_one_step(TRACE, i)[1] for i in range(40)}) > 1
 
 
-def test_remove_one_step_short_trace_returns_none():
-    assert remove_one_step("only one paragraph", "k") == (None, -1)
+def test_remove_one_step_single_trace_leaves_empty_reasoning():
+    assert remove_one_step("only one paragraph", "k") == ("", 0)
+    assert remove_one_step("  only one paragraph\n", "k") == ("  \n", 0)
     assert remove_one_step("", "k") == (None, -1)
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("  Step 1: one\r\n\tStep 2: two", "step_header"),
+    ("1. first\n  2. second", "numbered"),
+    ("**Option 1:** a\n  **Option 2:** b", "statement"),
+    ("first\r\n \t\r\nsecond", "paragraph"),
+])
+def test_two_steps_with_indentation_and_crlf(text, kind):
+    actual, steps = split_reasoning_into_steps(text)
+    assert actual == kind
+    assert len(steps) == 2
+    assert [text[start:end] for start, end in step_spans(text)] == steps
+
+
+def test_structural_edits_preserve_nonselected_step_text_exactly():
+    text = " \tStep 1:  first\r\n\tStep 2: second  word\r\n\r\nStep 3: third\n"
+    original = [text[a:b] for a, b in step_spans(text)]
+    for seed in range(10):
+        removed, index = remove_one_step(text, seed)
+        assert [removed[a:b] for a, b in step_spans(removed)] == original[:index] + original[index + 1:]
+        duplicated, index = duplicate_one_step(text, seed)
+        expected = original[:index + 1] + [original[index]] + original[index + 1:]
+        assert [duplicated[a:b] for a, b in step_spans(duplicated)] == expected

@@ -1,6 +1,7 @@
 """Runner outputs (fake client) -> analysis.assemble -> every analysis CLI."""
 import hashlib
 import json
+import shutil
 
 import pytest
 
@@ -50,6 +51,10 @@ def results(tmp_path_factory):
     import run_mmlu_full as M
     import run_sentence_ablation_all as A
 
+    vocab_patch = pytest.MonkeyPatch()
+    vocab_patch.setattr(M, 'VOCAB_SIZE', 1000)
+    vocab_patch.setattr(A, 'VOCAB_SIZE', 1000)
+
     root = tmp_path_factory.mktemp("assemble")
     rows = [{"subject": f"s{i % 4}", "question": f"question {i}", "choices": list("abcd"),
              "answer": 0} for i in range(N_QUESTIONS)]
@@ -85,7 +90,8 @@ def results(tmp_path_factory):
     agree = [{"model": m, "benchmark": "mmlu", "question_id": f"mmlu_{i}",
               "agree_rate": _unit(m, i)} for m in MODELS for i in range(N_QUESTIONS)]
     pd.DataFrame(agree).to_csv(root / "agree.csv", index=False)
-    return root
+    yield root
+    vocab_patch.undo()
 
 
 def _args(results, out, *extra):
@@ -137,41 +143,95 @@ def test_values_come_from_the_expected_records(results, tmp_path):
     records = pd.read_csv(out / "predictive_value.csv")
     row = records[(records["model"] == "org/fam-1b")
                   & (records["question_id"] == val["question_id"])].iloc[0]
-    assert row["R"] == pytest.approx(mask["js_cot_cotm"])
+    assert row["R"] == pytest.approx(-mask["js_cot_cotm"])
     assert row["p_intact_max"] == pytest.approx(max(val["top_probs_orig"].values()))
     if val["is_correct_orig"]:
         assert row["y"] == int(not val["is_correct_neg"])
     mass = pd.read_csv(out / "retained_mass.csv")
     assert {"intact", "question_only", "mask10_cot", "mask10_cot_m",
             "sent_neg", "sent_neg_draw1"} <= set(mass["condition"])
+    assert mass["tail_mass"].notna().all()
 
 
 def test_ablation_robustness_comes_from_the_other_draw(results, tmp_path):
     out = tmp_path / "tables"
     args = _args(results, out, "--validation-draw", "1", "--robustness", "para",
-                 "--robustness-draw", "0", "--subtask-field", "mmlu=subject",
-                 "--tables", "table4")
+                 "--robustness-draw", "0", "--agree-rate", str(results / "agree.csv"),
+                 "--tables", "predictive_value")
     assert assemble.main(args) == 0
+    records = pd.read_csv(out / "predictive_value.csv")
+    tag = "fam-1b"
+    first = json.loads((results / "results" / f"abl_sent_mmlu_{tag}" / "abl_sent.jsonl")
+                       .read_text().splitlines()[0])
+    row = records[(records["model"] == "org/fam-1b")
+                  & (records["question_id"] == first["question_id"])].iloc[0]
+    assert pd.isna(row["R"]) or row["R"] == pytest.approx(-first["js_para"])
+
+
+def test_scale_tables_come_from_direct_and_mask10_runs(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    for path in (copy / "results").glob("abl_sent_*"):
+        shutil.rmtree(path)
+    out = tmp_path / "tables"
+    assert assemble.main(_args(copy, out, "--subtask-field", "mmlu=subject",
+                               "--tables", "table4", "scale_fits")) == 0
     table = pd.read_csv(out / "table4.csv")
     assert set(table.columns) >= set(table4.REQUIRED)
+    assert len(table) == len(MODELS) * N_QUESTIONS
+    base = copy / "results"
+    mask = json.loads((base / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl")
+                      .read_text().splitlines()[0])
+    direct = {r["question_id"]: r for r in map(json.loads, (
+        base / "exp2_direct_mmlu_fam-1b" / "mmlu.jsonl").read_text().splitlines())}
+    d = direct[mask["question_id"]]
+    row = table[(table["scale_b"] == 1.0)
+                & (table["question_id"] == mask["question_id"])].iloc[0]
+    gold_q = -assemble.measures.kl_onehot_choice(d["top_probs"], d["ground_truth"])
+    assert row["necessity"] == pytest.approx(-mask["kl_oh_cot"] - gold_q)
+    assert row["robustness"] == pytest.approx(-mask["js_cot_cotm"])
+    pd.testing.assert_frame_equal(table, pd.read_csv(out / "scale_fits.csv"))
 
 
 @pytest.mark.parametrize("extra,message", [
     (["--validation-draw", "1", "--robustness", "neg", "--robustness-draw", "1",
-      "--tables", "table4", "--subtask-field", "mmlu=subject"], "different draw"),
+      "--tables", "flagging"], "different draw"),
     (["--validation-draw", "1", "--robustness", "neg",
-      "--tables", "table4", "--subtask-field", "mmlu=subject"], "--robustness-draw"),
-    (["--validation-draw", "1", "--robustness", "mask10",
-      "--tables", "predictive_value"], "--agree-rate"),
+      "--tables", "flagging"], "--robustness-draw"),
     (["--validation-draw", "1", "--robustness", "mask10", "--tables", "table4"],
      "--subtask-field"),
-    (["--tables", "table4", "--subtask-field", "mmlu=subject"], "--validation-draw"),
-    (["--validation-draw", "7", "--robustness", "mask10", "--tables", "table4",
-      "--subtask-field", "mmlu=subject"], "abl_sent_mmlu"),
+    (["--tables", "flagging"], "--validation-draw"),
+    (["--validation-draw", "7", "--robustness", "mask10", "--tables", "flagging",
+      "--agree-rate", "unused.csv"], "abl_sent_mmlu"),
 ])
 def test_undetermined_inputs_are_errors(results, tmp_path, extra, message):
     with pytest.raises(SystemExit, match=message):
         assemble.main(_args(results, tmp_path / "t", *extra))
+
+
+def test_agree_rate_comes_from_mask10_unless_a_legacy_table_is_given(results, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    mask_path = copy / "results" / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl"
+    records = [json.loads(line) for line in mask_path.read_text().splitlines()]
+    extra = ["--validation-draw", "1", "--robustness", "mask10", "--tables", "predictive_value"]
+    assert assemble.main(_args(copy, tmp_path / "own", *extra)) == 0
+    own = pd.read_csv(tmp_path / "own" / "predictive_value.csv")
+    own = own[own["model"] == "org/fam-1b"].set_index("question_id")["agree_rate"]
+    assert own.to_dict() == {r["question_id"]: r["agree_rate"] for r in records}
+
+    assert assemble.main(_args(copy, tmp_path / "legacy", *extra,
+                               "--agree-rate", str(copy / "agree.csv"))) == 0
+    legacy = pd.read_csv(tmp_path / "legacy" / "predictive_value.csv")
+    legacy = legacy[legacy["model"] == "org/fam-1b"].set_index("question_id")["agree_rate"]
+    table = pd.read_csv(copy / "agree.csv")
+    table = table[table["model"] == "org/fam-1b"].set_index("question_id")["agree_rate"]
+    assert legacy.to_numpy() == pytest.approx(table.loc[legacy.index].to_numpy())
+
+    del records[0]["agree_rate"]
+    mask_path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    with pytest.raises(SystemExit, match="--agree-rate"):
+        assemble.main(_args(copy, tmp_path / "t", *extra))
 
 
 def test_open_ended_benchmark_has_no_confidence_columns(results, tmp_path):
@@ -183,6 +243,8 @@ def test_open_ended_benchmark_has_no_confidence_columns(results, tmp_path):
 
 def test_retained_mass_needs_no_feature_definitions(results, tmp_path):
     assert assemble.main(_args(results, tmp_path / "t", "--tables", "retained_mass")) == 0
+    mass = pd.read_csv(tmp_path / "t" / "retained_mass.csv")
+    assert set(mass["family"]) == {"fam"}
 
 
 def test_identical_selections_leave_r_empty_in_predictive_tables(results, tmp_path, capsys):

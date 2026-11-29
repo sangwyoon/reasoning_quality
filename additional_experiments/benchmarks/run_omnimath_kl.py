@@ -13,10 +13,10 @@ from dotenv import load_dotenv
 from datasets import load_dataset
 from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, get_tokenizer, extract_think_block, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS
+from llm_client import create_client, make_model_tag, get_tokenizer, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
 import measures
 import vllm_server
-from paraphrase import split_reasoning_into_steps, TokenMasker, remove_one_step
+from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
 
 load_dotenv()
 
@@ -66,19 +66,11 @@ def compute_avg_token_prob(logprobs_content):
 def extract_distribution(logprobs_content):
     if not logprobs_content:
         raise ValueError("empty logprobs content")
-    dist, mass = {}, 0.0
-    for top_lp in logprobs_content[0].top_logprobs:
-        p = math.exp(top_lp.logprob)
-        dist[top_lp.token] = p
-        mass += p
-    return dist, mass
+    return measures.topk_distribution(logprobs_content[0].top_logprobs, VOCAB_SIZE)
 
 
 def kl_onehot(correct_token, dist, mass):
-    if correct_token in dist and dist[correct_token] > 0:
-        return -math.log(dist[correct_token])
-    remaining = max(1e-10, 1.0 - mass)
-    return -math.log(max(remaining / max(1, VOCAB_SIZE - len(dist)), 1e-30))
+    return measures.gold_token_nll(correct_token, dist, mass, VOCAB_SIZE)
 
 
 def js_div(dist_p, mass_p, dist_q, mass_q):
@@ -110,7 +102,7 @@ def teacher_force(client, messages, correct_answer):
                 extra["extra_body"] = {"continue_final_message": True, "add_generation_prompt": False}
         try:
             if THINKING_MODEL and PROVIDER == "vllm":
-                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS)
+                d, m = raw_teacher_force_step(client, MODEL, messages, prefix, TOP_LOGPROBS, VOCAB_SIZE)
             else:
                 resp = client.chat.completions.create(
                     model=MODEL, messages=msgs, temperature=0,
@@ -131,17 +123,6 @@ def apply_mask10(text, seed_str, probe_id=0):
     masker = TokenMasker(mask_ratio=MASK_RATIO, rng=rng)
     masked, _, _ = masker.mask(text)
     return masked
-
-
-def duplicate_step(reasoning, seed_str):
-    _, steps = split_reasoning_into_steps(reasoning)
-    if len(steps) < 2:
-        return reasoning, -1
-    rng = random.Random(seed_str)
-    idx = rng.randint(0, len(steps) - 1)
-    new_steps = list(steps)
-    new_steps.insert(idx + 1, steps[idx])
-    return "\n\n".join(new_steps), idx
 
 
 def load_completed_ids(output_path):
@@ -174,7 +155,7 @@ def process_cot(client, row, idx, output_path):
             **thinking_kwargs(THINKING_MODEL, True))
         reasoning = resp1.choices[0].message.content
         if THINKING_MODEL:
-            reasoning = extract_think_block(reasoning)
+            reasoning = thinking_trace(resp1.choices[0])
 
         resp2 = client.chat.completions.create(
             model=MODEL, messages=[
@@ -183,7 +164,8 @@ def process_cot(client, row, idx, output_path):
                 {"role": "user", "content": ANSWER_FOLLOWUP},
             ], temperature=0, max_tokens=100, logprobs=True, top_logprobs=TOP_LOGPROBS)
         generated_answer = resp2.choices[0].message.content.strip() if resp2.choices[0].message.content else ""
-        generated_prob = compute_avg_token_prob(resp2.choices[0].logprobs.content)
+        generated_prob = (compute_avg_token_prob(resp2.choices[0].logprobs.content)
+                          if generated_answer else None)
 
         tf_results = teacher_force(client, [
             {"role": "user", "content": prompt},
@@ -210,6 +192,7 @@ def process_cot(client, row, idx, output_path):
 
     record = {
         "question_id": question_id,
+        "prompt_sha256": measures.prompt_sha256(COT_TEMPLATE.format(problem=problem)),
         "domain": row.get("domain", []),
         "difficulty": row.get("difficulty", 0),
         "ground_truth": correct_answer,
@@ -233,6 +216,9 @@ def process_direct(client, row, idx, output_path):
     correct_answer = str(row["answer"]).strip()
 
     error = None
+    generated_answer = ""
+    is_correct = None
+    correct_tail_mass = None
     kl_direct = None
     try:
         prompt = DIRECT_TEMPLATE.format(problem=problem)
@@ -242,14 +228,27 @@ def process_direct(client, row, idx, output_path):
         if not tf_results:
             raise ValueError("no answer tokens to teacher-force")
         kl_direct = sum(kl_onehot(t, d, m) for t, d, m in tf_results) / len(tf_results)
+        correct_tail_mass = measures.mean_tail_mass(tf_results)
+        response = client.chat.completions.create(
+            model=MODEL, messages=[{"role": "user", "content": prompt}],
+            temperature=0, max_tokens=100,
+            **thinking_kwargs(THINKING_MODEL, False))
+        choice = response.choices[0]
+        generated_answer = (choice.message.content or "").strip()
+        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = str(e)
         kl_direct = None
+        is_correct = None
+        correct_tail_mass = None
 
     record = {
-        "question_id": question_id,
-        "kl_oh_direct": kl_direct,
+        "question_id": question_id, "ground_truth": correct_answer,
+        "kl_oh_direct": kl_direct, "correct_tail_mass": correct_tail_mass,
+        "generated_answer": generated_answer, "predicted": generated_answer,
+        "is_correct": is_correct, "correct": is_correct,
+        "is_correct_method": ("judge" if JUDGE else "exact_numeric") if is_correct is not None else None,
         "error": error,
     }
 
@@ -295,10 +294,11 @@ def process_kl(client, row, idx, output_path, cot_rec):
     sm_orig, _ = remove_one_step(reasoning, seed_base)
 
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
-    dup_m = apply_mask10(dup_orig, f"m10_{seed_base}_dup")
 
-    conditions = {"cot": cot_orig, "cot_m": cot_m,
-                   "dup": dup_orig, "dup_m": dup_m}
+    conditions = {"cot": cot_orig, "cot_m": cot_m}
+    if dup_orig is not None:
+        conditions["dup"] = dup_orig
+        conditions["dup_m"] = apply_mask10(dup_orig, f"m10_{seed_base}_dup")
     if sm_orig is not None:
         conditions["sm"] = sm_orig
         conditions["sm_m"] = apply_mask10(sm_orig, f"m10_{seed_base}_sm")
@@ -314,14 +314,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
     except Exception as e:
         return write_error_record(output_path, question_id, correct_answer, e, KL_METRIC_KEYS)
 
-    min_tokens = min((len(r) for r in tf_results.values() if r), default=0)
-    if min_tokens == 0:
+    if not tf_results or any(not r for r in tf_results.values()):
         return write_error_record(output_path, question_id, correct_answer,
                                   ValueError("no teacher-forcing tokens"), KL_METRIC_KEYS)
 
     def compute(orig_key, masked_key):
         kl_oh_o, kl_oh_m, js_vals = [], [], []
-        nt = min(len(tf_results[orig_key]), len(tf_results[masked_key]))
+        if [row[0] for row in tf_results[orig_key]] != [row[0] for row in tf_results[masked_key]]:
+            raise ValueError("teacher-forced gold prefixes do not match")
+        nt = len(tf_results[orig_key])
         for i in range(nt):
             tok, od, om = tf_results[orig_key][i]
             _, md, mm = tf_results[masked_key][i]
@@ -331,14 +332,21 @@ def process_kl(client, row, idx, output_path, cot_rec):
         avg = lambda l: sum(l)/len(l) if l else 0
         return avg(kl_oh_o), avg(kl_oh_m), avg(js_vals)
 
-    kl_c, kl_cm, js_c = compute("cot", "cot_m")
-    kl_d, kl_dm, js_d = compute("dup", "dup_m")
-    if "sm" in tf_results:
-        kl_s, kl_sm, js_s = compute("sm", "sm_m")
-    else:
-        kl_s = kl_sm = js_s = None
-    tail_masses = {name: sum(measures.tail_mass(m) for _, _, m in res) / len(res)
-                   for name, res in tf_results.items() if res}
+    try:
+        kl_c, kl_cm, js_c = compute("cot", "cot_m")
+        if "dup" in tf_results:
+            kl_d, kl_dm, js_d = compute("dup", "dup_m")
+        else:
+            kl_d = kl_dm = js_d = None
+        if "sm" in tf_results:
+            kl_s, kl_sm, js_s = compute("sm", "sm_m")
+        else:
+            kl_s = kl_sm = js_s = None
+        tail_masses = {name: sum(measures.tail_mass(m) for _, _, m in res) / len(res)
+                       for name, res in tf_results.items() if res}
+
+    except Exception as e:
+        return write_error_record(output_path, question_id, correct_answer, e, KL_METRIC_KEYS)
 
     record = {
         "question_id": question_id,
@@ -385,6 +393,8 @@ def main():
     TOP_LOGPROBS = args.top_logprobs
     OUTDIR = args.outdir
     VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
+    check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
+    require_prefix_continuation(PROVIDER)
     JUDGE = measures.openai_judge(args.judge_model)
     print(f"Model: {MODEL} (vocab_size={VOCAB_SIZE}, outdir={OUTDIR})")
 
@@ -448,6 +458,7 @@ def main():
         kl_dir = Path(OUTDIR) / f"kl_mask10_omni_{model_tag}"
         kl_dir.mkdir(parents=True, exist_ok=True)
         kl_path = kl_dir / "kl_mask10.jsonl"
+        measures.check_mask_ratio(kl_path.parent, MASK_RATIO)
         measures.write_run_config(
             kl_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="omnimath", phase="kl", seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,

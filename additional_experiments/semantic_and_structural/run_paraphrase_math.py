@@ -1,7 +1,6 @@
 
 import json
 import math
-import re
 import argparse
 import random
 import threading
@@ -9,7 +8,6 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from dotenv import load_dotenv
-from datasets import load_dataset
 from tqdm import tqdm
 
 from paraphrase import (
@@ -31,6 +29,7 @@ PARAPHRASE_MODEL = "gpt-4.1-nano"
 JUDGE_MODEL = measures.DEFAULT_JUDGE_MODEL
 JUDGE = measures.openai_judge(JUDGE_MODEL)
 VOCAB_SIZE = None
+DATA_PATH = "data/math_test.jsonl"
 TOP_LOGPROBS = 200
 
 COT_TEMPLATE = """Solve the following math problem step by step.
@@ -57,8 +56,7 @@ paraphraser = None
 # ---------------------------------------------------------------------------
 
 def extract_boxed_answer(solution: str) -> str:
-    matches = re.findall(r'\\boxed\{([^}]+)\}', solution)
-    return matches[-1] if matches else ""
+    return measures.extract_boxed_answer(solution)
 
 
 def compute_avg_token_prob(logprobs_content):
@@ -123,6 +121,15 @@ def teacher_force_correct_prob(client, model, messages_before_answer, correct_an
     return avg_prob, token_probs
 
 
+def load_data():
+    with open(DATA_PATH) as f:
+        return [json.loads(line) for line in f]
+
+
+def gold_answer(row):
+    return row.get("answer", extract_boxed_answer(row.get("solution", "")))
+
+
 def load_completed_ids(output_path: Path) -> set:
     completed = set()
     if output_path.exists():
@@ -174,7 +181,7 @@ def process_paraphrase(client, model, row, idx, output_path,
 
     try:
         problem = row["problem"]
-        correct_answer = extract_boxed_answer(row["solution"])
+        correct_answer = gold_answer(row)
         prompt = COT_TEMPLATE.format(problem=problem)
         if cot_record.get("error") is not None:
             raise ValueError(f"CoT record has an error: {cot_record['error']}")
@@ -190,20 +197,8 @@ def process_paraphrase(client, model, row, idx, output_path,
         if paraphrase_mode == "mask":
             rng = random.Random(f"{seed}_{question_id}_mask_p0")
             masker = TokenMasker(mask_ratio=mask_ratio, rng=rng)
-
-            mask_info = {}
-            new_steps = []
-            total_masked = 0
-            total_tokens = 0
-            for si, step in enumerate(steps):
-                masked_text, num_masked, num_total = masker.mask(step)
-                new_steps.append(masked_text)
-                total_masked += num_masked
-                total_tokens += num_total
-                if num_masked > 0:
-                    mask_info[str(si)] = f"{num_masked}/{num_total} tokens masked"
-
-            paraphrased_reasoning = "\n\n".join(new_steps)
+            paraphrased_reasoning, num_masked, num_total = masker.mask(original_reasoning)
+            mask_info = {"trace": f"{num_masked}/{num_total} tokens masked"}
             selected_indices = list(range(len(steps)))
             transformations = mask_info
         else:
@@ -293,7 +288,7 @@ def process_paraphrase(client, model, row, idx, output_path,
             "question_id": question_id,
             "type": row.get("type", ""),
             "level": row.get("level", ""),
-            "ground_truth": extract_boxed_answer(row.get("solution", "")),
+            "ground_truth": gold_answer(row),
             "paraphrase_mode": paraphrase_mode,
             "mask_ratio": mask_ratio if paraphrase_mode == "mask" else None,
             "num_paraphrase": num_paraphrase if paraphrase_mode != "mask" else None,
@@ -356,13 +351,15 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
         output_dir = Path("results") / f"exp3_paraphrase_n{num_paraphrase}_math_{mtag}"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "math.jsonl"
+    if paraphrase_mode == "mask":
+        measures.check_mask_ratio(output_dir, mask_ratio)
     measures.write_run_config(
         output_path, model=model, dataset="math", phase=mode_label, seed=seed,
         mask_ratio=mask_ratio if paraphrase_mode == "mask" else None, n_probes=1,
         top_logprobs=TOP_LOGPROBS, num_paraphrase=num_paraphrase, judge_model=JUDGE_MODEL, vocab_size=VOCAB_SIZE)
 
-    print("Loading MATH dataset...")
-    dataset = load_dataset("qwedsacf/competition_math", split="train")
+    print(f"Loading MATH questions from {DATA_PATH}...")
+    dataset = load_data()
 
     completed_ids = load_completed_ids(output_path)
 
@@ -375,6 +372,8 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
         if qid not in cot_map:
             no_cot += 1
             continue
+        measures.check_pairing(
+            cot_map[qid], qid, COT_TEMPLATE.format(problem=row["problem"]), gold_answer(row))
         pending.append((i, row, cot_map[qid]))
 
     total = len(dataset)
@@ -444,4 +443,7 @@ def main():
 
 
 if __name__ == "__main__":
+    measures.reject_off_protocol(
+        "Open-ended scoring by generated-answer probability",
+        "use the kl phase of the open-ended runners or run_sentence_ablation_all.py")
     main()

@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -119,7 +121,11 @@ def test_report_structure_and_outputs(tmp_path):
                     n_boot=50, n_splits=2)
     report, split = pv.build_report(data, info, cfg)
     pv.write_outputs(report, split, tmp_path)
-    assert (tmp_path / "split.json").exists() and (tmp_path / "report.md").exists()
+    saved = json.loads((tmp_path / "split.json").read_text())
+    train_q, test_q = saved["train_question_ids"], saved["heldout_question_ids"]
+    assert not set(train_q) & set(test_q)
+    assert set(train_q) | set(test_q) == set(data["question_id"])
+    assert (tmp_path / "report.md").exists()
     assert report["counts"]["train_questions"] + report["counts"]["test_questions"] == info["questions_used"]
     assert "refit_over_random_splits" in report
     assert set(report["per_family_conditional_on_fitted_predictor"]) == {"f0", "f1"}
@@ -133,3 +139,57 @@ def test_regimes_adjusted_probabilities():
         assert 0 <= v["ci95"][0] <= v["adjusted_failure_prob"] <= v["ci95"][1] <= 1
     r = out["regimes"]
     assert r["low N / high R"]["adjusted_failure_prob"] > r["low N / low R"]["adjusted_failure_prob"]
+
+
+def test_bstar_adds_gold_logprobs_product_and_size_interactions():
+    base, star = pv.model_specs()["B"], pv.model_specs()["B*"]
+    added = [c for c in star[0] + star[1] if c not in base[0] + base[1]]
+    assert sorted(added) == sorted([
+        "logp_gold_intact", "logp_gold_q", "logp_gold_product",
+        "logp_gold_intact_x_log_size", "logp_gold_q_x_log_size"])
+    assert set(added) <= set(star[0]) and star[2] == base[2]
+    data, _ = pv.prepare(make_records("r_indep", n_q=20))
+    a, b, size = data["logp_gold_intact"], data["logp_gold_q"], data["log_size"]
+    np.testing.assert_allclose(data["logp_gold_product"], a * b)
+    np.testing.assert_allclose(data["logp_gold_intact_x_log_size"], a * size)
+    np.testing.assert_allclose(data["logp_gold_q_x_log_size"], b * size)
+
+
+def test_split_ids_are_qualified_by_benchmark():
+    df = make_records("r_indep", n_q=30)
+    both = pd.concat([df, df.assign(benchmark="b1")], ignore_index=True)
+    data, info = pv.prepare(both)
+    assert info["questions_used"] == 2 * pv.prepare(df)[1]["questions_used"]
+    assert {q.split(":")[0] for q in data["question_id"]} == {"b0", "b1"}
+
+
+def test_gains_by_benchmark_and_checkpoint():
+    df = make_records("r_indep", n_q=100)
+    both = pd.concat([df, df.assign(benchmark="b1")], ignore_index=True)
+    data, info = pv.prepare(both)
+    cfg = pv.Config(seed=1, n_knots=4, c_grid=(1.0,), inner_folds=3, n_boot=20)
+    report, split = pv.build_report(data, info, cfg, skip_refit=True)
+    cells = report["per_benchmark_checkpoint_conditional_on_fitted_predictor"]
+    assert [(c["benchmark"], c["model"]) for c in cells] == [
+        (b, m) for b in ("b0", "b1") for m in ("m0", "m1", "m2")]
+    assert sum(c["test_rows"] for c in cells) == len(split["test"])
+    assert set(cells[0]["gains"]) == set(pv.gain_definitions())
+    assert "## Gains by benchmark and checkpoint" in pv.render_markdown(report)
+
+
+def test_regimes_use_the_same_spline_controls(monkeypatch):
+    data, _ = pv.prepare(make_records("r_indep", n_q=100))
+    seen = []
+    original = pv._make_pipeline
+
+    def spy(spline, linear, cat, C, cfg):
+        seen.append((list(spline), list(linear), list(cat), cfg.n_knots, cfg.degree))
+        return original(spline, linear, cat, C, cfg)
+
+    monkeypatch.setattr(pv, "_make_pipeline", spy)
+    regimes.adjusted_failure_by_regime(data, seed=2, n_boot=20)
+    spline, linear, cat, knots, degree = seen[-1]
+    varying = [c for c in pv.BASE_SPLINE if data[c].nunique() > 1]
+    assert spline == varying and (knots, degree) == (5, 3)
+    assert {"regime_1", "regime_2", "regime_3"} <= set(linear)
+    assert cat == [c for c in pv.BASE_CAT if data[c].nunique() > 1]

@@ -3,6 +3,12 @@ import math
 from types import SimpleNamespace
 
 import run_mmlu_qwen3 as R
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def vocabulary(monkeypatch):
+    monkeypatch.setattr(R, 'VOCAB_SIZE', 1000)
 
 ROW = {"subject": "x", "question": "q", "choices": ["a", "b", "c", "d"], "answer": 0}
 
@@ -29,11 +35,11 @@ def _run(tmp_path, reasoning, **extra):
     return rec, client
 
 
-def test_sm_condition_skipped_for_single_step_trace(tmp_path):
+def test_single_step_removal_evaluates_empty_trace(tmp_path):
     rec, client = _run(tmp_path, "just one paragraph of reasoning here")
-    assert rec["kl_oh_sm"] is None and rec["kl_oh_sm_m"] is None and rec["js_sm_smm"] is None
+    assert rec["kl_oh_sm"] is not None and rec["kl_oh_sm_m"] is not None and rec["js_sm_smm"] == 0
     assert rec["kl_oh_cot"] is not None and rec["kl_oh_dup_m"] is not None
-    assert client.n_calls == 4  # cot, cot_m, dup, dup_m
+    assert client.n_calls == 6  # cot, cot_m, dup, dup_m, empty, masked empty
 
 
 def test_sm_condition_present_for_multi_step_trace(tmp_path):

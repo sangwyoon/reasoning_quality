@@ -8,6 +8,10 @@ Input is either
   ``question_id`` and ``subtask``). Means are then computed with the same
   truncation and normalization, and the subtask bootstrap is available.
 
+The fits use the means rounded to the table's displayed precision
+(``table4.DEFAULT_DECIMALS``); the pooled average of rounded means is not
+rounded again.
+
 Fits (numpy least squares): ``value = b0 + b1 * s + b2 * s**2`` with
 ``s = log(size_B)``, for each (family, benchmark) and for the equal-weight
 pool across benchmarks (the mean of benchmark means at each scale, over the
@@ -18,8 +22,10 @@ parameters; ``interior`` (turning point strictly between the smallest and
 largest scale); slopes (per unit of log size) at the smallest and largest
 scale; ``expected_sign`` (necessity: beta2 < 0, robustness: beta2 > 0).
 
-Subtask bootstrap (records input only): within each family, subtasks
-(benchmark, subtask) are resampled with replacement; at each scale the
+Subtask bootstrap (records input only): the outcome is the raw item value (no
+truncation or normalization), averaged per (benchmark, subtask, scale) cell
+with at least ``MIN_VALID_OBS`` valid observations; other cells are left out.
+Within each family, subtasks (benchmark, subtask) are resampled with replacement; at each scale the
 subtask means are averaged with equal weight; the quadratic is refit. Among
 replicates with >= 3 distinct scales we report the fraction with the
 expected curvature sign and the fraction that also have an interior turning
@@ -45,6 +51,7 @@ EXPECTED_SIGN = {"necessity": -1, "robustness": 1}
 DEFAULT_N_BOOT = 500
 DEFAULT_SEED = 0
 MIN_SCALES = 3
+MIN_VALID_OBS = 5
 
 
 def fit_quadratic(sizes_b, values) -> dict | None:
@@ -95,6 +102,8 @@ def means_from_records(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def fits_from_means(means: pd.DataFrame) -> list:
+    means = means.assign(mean=[round(float(v), table4.DEFAULT_DECIMALS)
+                               for v in means["mean"]])
     out = []
     for m in MEASURES:
         sub = means[means["measure"] == m]
@@ -111,28 +120,24 @@ def fits_from_means(means: pd.DataFrame) -> list:
 
 
 def _subtask_matrix(fam_df: pd.DataFrame, measure: str):
-    """(subtask x scale) matrix of subtask means of normalized values."""
-    col = measure + "_norm"
+    """(subtask x scale) matrix of subtask means of raw values."""
     key = fam_df["benchmark"].astype(str) + "/" + fam_df["subtask"].astype(str)
-    tab = (fam_df.assign(_k=key).groupby(["_k", "scale_b"])[col].mean()
-           .unstack("scale_b"))
+    cells = fam_df.assign(_k=key).groupby(["_k", "scale_b"])[measure]
+    tab = (cells.mean().where(cells.count() >= MIN_VALID_OBS)
+           .unstack("scale_b").dropna(how="all"))
     return tab.index.to_numpy(), tab.columns.to_numpy(dtype=float), tab.to_numpy()
 
 
 def subtask_bootstrap(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
                       seed: int = DEFAULT_SEED) -> list:
-    df = df.copy()
-    df["question_id"] = df["question_id"].astype(str)
     rng = np.random.default_rng(seed)
     out = []
-    for m in MEASURES:
-        df[m + "_norm"] = table4.normalize(df, m)
     for m in MEASURES:
         for fam, fdf in df.groupby("family", sort=True):
             _, scales, mat = _subtask_matrix(fdf, m)
             n_sub = mat.shape[0]
             n_valid = n_curv = n_curv_int = 0
-            for _ in range(n_boot):
+            for _ in range(n_boot if n_sub else 0):
                 draw = mat[rng.integers(0, n_sub, size=n_sub)]
                 with np.errstate(all="ignore"):
                     curve = np.nanmean(draw, axis=0)
