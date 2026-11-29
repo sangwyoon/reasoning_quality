@@ -7,11 +7,10 @@ import random
 import argparse
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, get_tokenizer, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
 import measures
@@ -57,7 +56,7 @@ write_lock = threading.Lock()
 
 
 def extract_gsm8k_answer(answer_text):
-    match = re.search(r'####\s*(.+)', answer_text)
+    match = re.search(r'####\s*(.+)', answer_text or "")
     if match:
         return match.group(1).strip()
     return ""
@@ -143,7 +142,7 @@ def load_completed_ids(output_path):
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     continue
@@ -158,6 +157,7 @@ def process_cot(client, row, idx, output_path):
     correct_answer = extract_gsm8k_answer(row["answer"])
 
     error = None
+    error_kind = None
     reasoning = ""
     generated_answer = ""
     try:
@@ -183,7 +183,8 @@ def process_cot(client, row, idx, output_path):
         correct_prob = generated_prob if is_correct else 0.0
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         is_correct = None
         correct_prob = None
         generated_prob = None
@@ -197,6 +198,7 @@ def process_cot(client, row, idx, output_path):
         "generated_prob": generated_prob,
         "correct_prob": correct_prob,
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
     with write_lock:
@@ -213,6 +215,7 @@ def process_direct(client, row, idx, output_path):
     correct_answer = extract_gsm8k_answer(row["answer"])
 
     error = None
+    error_kind = None
     generated_answer = ""
     try:
         prompt = DIRECT_TEMPLATE.format(problem=problem)
@@ -226,7 +229,8 @@ def process_direct(client, row, idx, output_path):
         correct_prob = generated_prob if is_correct else 0.0
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         is_correct = None
         correct_prob = None
         generated_prob = None
@@ -239,6 +243,7 @@ def process_direct(client, row, idx, output_path):
         "generated_prob": generated_prob,
         "correct_prob": correct_prob,
         "error": error,
+        "error_kind": error_kind,
     }
     with write_lock:
         with open(output_path, "a") as f:
@@ -249,7 +254,8 @@ def process_direct(client, row, idx, output_path):
 def write_error_record(output_path, question_id, correct_answer, exc, metric_keys):
     """Report a failed item on stderr and store a record with ``error`` and empty metrics."""
     print(f"[ERROR] {question_id}: {exc}", file=sys.stderr)
-    record = {"question_id": question_id, "ground_truth": correct_answer, "error": str(exc)}
+    record = {"question_id": question_id, "ground_truth": correct_answer, "error": measures.describe_exception(exc),
+              "error_kind": measures.error_kind(exc)}
     record.update({k: None for k in metric_keys})
     with write_lock:
         with open(output_path, "a") as f:
@@ -271,7 +277,7 @@ def process_kldiv(client, row, idx, output_path, cot_rec):
     question_id = f"gsm_{idx}"
     problem = row["question"]
     correct_answer = extract_gsm8k_answer(row["answer"])
-    if not correct_answer.strip():
+    if not (correct_answer or "").strip():
         return write_error_record(output_path, question_id, correct_answer,
                                   ValueError("empty gold answer"), KLDIV_METRIC_KEYS)
 
@@ -339,7 +345,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
     question_id = f"gsm_{idx}"
     problem = row["question"]
     correct_answer = extract_gsm8k_answer(row["answer"])
-    if not correct_answer.strip():
+    if not (correct_answer or "").strip():
         return write_error_record(output_path, question_id, correct_answer,
                                   ValueError("empty gold answer"), KL_METRIC_KEYS)
 
@@ -351,8 +357,8 @@ def process_kl(client, row, idx, output_path, cot_rec):
     seed_base = f"{SEED}_{question_id}"
 
     cot_orig = reasoning
-    dup_orig, _ = duplicate_step(reasoning, seed_base)
-    sm_orig, _ = remove_one_step(reasoning, seed_base)
+    dup_orig, _ = duplicate_step(reasoning, f"{seed_base}_dup")
+    sm_orig, _ = remove_one_step(reasoning, f"{seed_base}_sm")
 
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
 
@@ -415,6 +421,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
+        "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
         "tail_mass": tail_masses,
     }
     with write_lock:
@@ -466,6 +473,8 @@ def main():
     print(f"Total: {len(data)}")
 
     # Phase 1: CoT
+    failed = []
+
     if args.phase in ("cot", "all"):
         cot_dir = Path("results") / f"exp1_cot_gsm8k_{model_tag}"
         cot_dir.mkdir(parents=True, exist_ok=True)
@@ -479,9 +488,8 @@ def main():
         print(f"Phase 1: CoT (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_cot, client, row, idx, cot_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="CoT"):
-                    pass
+                futures = {ex.submit(process_cot, client, row, idx, cot_path): f"gsm_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "CoT")
 
     # Phase 1b: Direct
     if args.phase in ("direct", "all"):
@@ -497,16 +505,16 @@ def main():
         print(f"Phase 1b: Direct (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_direct, client, row, idx, direct_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="Direct"):
-                    pass
+                futures = {ex.submit(process_direct, client, row, idx, direct_path): f"gsm_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "Direct")
 
     # Phase 1c: Necessity KL (CoT vs Direct)
     if args.phase in ("kldiv", "all"):
         cot_path = Path("results") / f"exp1_cot_gsm8k_{model_tag}" / "gsm8k.jsonl"
         if not cot_path.exists():
-            print("CoT not found.")
-            return
+            print("CoT results not found.")
+            measures.exit_on_failures(failed)
+            raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
         cot_map = {}
         with open(cot_path) as f:
             for line in f:
@@ -526,9 +534,8 @@ def main():
         print(f"Phase 1c: Necessity KL (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_kldiv, client, row, idx, kldiv_path, cot) for idx, row, cot in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="KL_div"):
-                    pass
+                futures = {ex.submit(process_kldiv, client, row, idx, kldiv_path, cot): f"gsm_{idx}" for idx, row, cot in pending}
+                failed += measures.drain_futures(futures, "KL_div")
 
         records = [r for r in map(json.loads, open(kldiv_path)) if r.get("error") is None]
         if records:
@@ -541,8 +548,9 @@ def main():
     if args.phase in ("kl", "all"):
         cot_path = Path("results") / f"exp1_cot_gsm8k_{model_tag}" / "gsm8k.jsonl"
         if not cot_path.exists():
-            print("CoT not found.")
-            return
+            print("CoT results not found.")
+            measures.exit_on_failures(failed)
+            raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
         cot_map = {}
         with open(cot_path) as f:
             for line in f:
@@ -563,9 +571,8 @@ def main():
         print(f"Phase 2: KL/JS (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_kl, client, row, idx, kl_path, cot) for idx, row, cot in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="KL_m10"):
-                    pass
+                futures = {ex.submit(process_kl, client, row, idx, kl_path, cot): f"gsm_{idx}" for idx, row, cot in pending}
+                failed += measures.drain_futures(futures, "KL_m10")
 
         records = []
         with open(kl_path) as f:
@@ -590,6 +597,8 @@ def main():
                 m = sum(r[ohm] for r in rs) / len(rs)
                 j = sum(r[js] for r in rs) / len(rs)
                 print(f"  {label:<4}: KL(oh∥orig)={o:.4f}  KL(oh∥masked)={m:.4f}  Δ={m-o:+.4f}  JS={j:.4f}")
+
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

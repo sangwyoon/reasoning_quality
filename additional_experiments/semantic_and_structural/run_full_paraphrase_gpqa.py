@@ -96,7 +96,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except json.JSONDecodeError:
                     continue

@@ -15,21 +15,32 @@ rounded again.
 Fits (numpy least squares): ``value = b0 + b1 * s + b2 * s**2`` with
 ``s = log(size_B)``, for each (family, benchmark) and for the equal-weight
 pool across benchmarks (the mean of benchmark means at each scale, over the
-benchmarks present at that scale). A fit needs >= 3 distinct scales.
+benchmarks present at that scale). A fit needs >= 3 distinct scales. When the
+benchmark set differs across scales the pooled curve can show purely
+compositional curvature: the pooled fit then carries ``benchmarks_by_scale`` /
+``n_benchmarks_by_scale`` / ``composition_varies``, and a sensitivity fit
+``pooled_equal_weight_common_scales`` uses only scales present for ALL
+benchmarks of the family (the bootstrap rows carry the same composition fields
+and ``frac_expected_curvature_common_scales``).
 
 Reported per fit: beta2; turning point ``exp(-b1 / (2 b2))`` in billions of
 parameters; ``interior`` (turning point strictly between the smallest and
 largest scale); slopes (per unit of log size) at the smallest and largest
 scale; ``expected_sign`` (necessity: beta2 < 0, robustness: beta2 > 0).
 
-Subtask bootstrap (records input only): the outcome is the raw item value (no
-truncation or normalization), averaged per (benchmark, subtask, scale) cell
-with at least ``MIN_VALID_OBS`` valid observations; other cells are left out.
-Within each family, subtasks (benchmark, subtask) are resampled with replacement; at each scale the
-subtask means are averaged with equal weight; the quadratic is refit. Among
-replicates with >= 3 distinct scales we report the fraction with the
-expected curvature sign and the fraction that also have an interior turning
-point. Seeded.
+Subtask bootstrap (records input only): same estimand as the tabulated
+fits. The outcome is the truncated, per-question min-max normalized value
+(``table4.normalize``), averaged per question and then per (benchmark,
+subtask, scale) cell; no minimum number of questions per cell is imposed, so
+the full-sample curve equals the tabulated means (the question-weighted ratio
+already down-weights small subtasks). The bootstrap is stratified by benchmark: within each
+(family, benchmark), subtasks are resampled with replacement; the scale mean of
+a benchmark is the question-weighted mean over the drawn subtasks (as in the
+table); the benchmark means are averaged with equal weight at each scale (the
+"pooled_equal_weight" curve); the quadratic is refit. Replicate curves are NOT
+rounded to the table's decimals (the tabulated fits are). Among replicates with
+>= 3 distinct scales we report the fraction with the expected curvature sign
+and the fraction that also have an interior turning point. Seeded.
 
 Outputs ``scale_fits.json`` and ``scale_fits.md``. These are descriptive fits
 of a three-parameter curve to few scales; they are not a test of a
@@ -45,13 +56,16 @@ import numpy as np
 import pandas as pd
 
 from analysis import table4
+from analysis.jsonutil import dumps_strict
 
 MEASURES = table4.MEASURES
 EXPECTED_SIGN = {"necessity": -1, "robustness": 1}
 DEFAULT_N_BOOT = 500
 DEFAULT_SEED = 0
 MIN_SCALES = 3
-MIN_VALID_OBS = 5
+COMMON_SCALE_BENCHMARK = "pooled_equal_weight_common_scales"
+BOOTSTRAP_OUTCOME_SCALE = ("normalized (truncated, per-question min-max; same as the table), "
+                           "pooled equal-weight over benchmarks, unrounded")
 
 
 def fit_quadratic(sizes_b, values) -> dict | None:
@@ -85,13 +99,21 @@ def add_flags(fit: dict | None, measure: str) -> dict | None:
     return fit
 
 
-def means_from_records(df: pd.DataFrame) -> pd.DataFrame:
-    """Per (family, benchmark, scale, measure) mean of normalized values."""
+def _normalized(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy of ``df`` with ``<measure>_norm`` columns (table4 pipeline)."""
     df = df.copy()
     df["question_id"] = df["question_id"].astype(str)
-    rows = []
+    table4._check_finite(df)
     for m in MEASURES:
         df[m + "_norm"] = table4.normalize(df, m)
+    return df
+
+
+def means_from_records(df: pd.DataFrame) -> pd.DataFrame:
+    """Per (family, benchmark, scale, measure) mean of normalized values."""
+    df = _normalized(df)
+    rows = []
+    for m in MEASURES:
         per_q = (df.groupby(["family", "benchmark", "scale_b", "question_id"])
                  [m + "_norm"].mean().dropna().reset_index())
         g = (per_q.groupby(["family", "benchmark", "scale_b"])[m + "_norm"]
@@ -112,49 +134,146 @@ def fits_from_means(means: pd.DataFrame) -> list:
             for bench, bsub in groups:
                 fit = add_flags(fit_quadratic(bsub["scale_b"], bsub["mean"]), m)
                 out.append(dict(family=fam, benchmark=bench, measure=m, fit=fit))
+            present = {float(sc): sorted(str(b) for b in g["benchmark"].unique())
+                       for sc, g in fsub.groupby("scale_b")}
+            comp = _composition(present, [str(b) for b, _ in groups])
             pooled = fsub.groupby("scale_b")["mean"].mean()
             fit = add_flags(fit_quadratic(pooled.index, pooled.to_numpy()), m)
             out.append(dict(family=fam, benchmark="pooled_equal_weight",
-                            measure=m, fit=fit))
+                            measure=m, fit=_with(fit, comp), **comp))
+            if comp["composition_varies"]:
+                # Sensitivity: only scales where every benchmark of the family is present.
+                common = [sc for sc, names in present.items()
+                          if len(names) == comp["n_benchmarks_in_family"]]
+                sub_c = pooled.loc[pooled.index.isin(common)]
+                fit_c = add_flags(fit_quadratic(sub_c.index, sub_c.to_numpy()), m)
+                row = dict(family=fam, benchmark=COMMON_SCALE_BENCHMARK,
+                           measure=m, sensitivity=True,
+                           scales_used=[float(x) for x in sorted(common)], fit=fit_c)
+                if fit_c is None:
+                    row["note"] = (f"fewer than {MIN_SCALES} common scales "
+                                   f"({len(common)}): not fitted")
+                out.append(row)
     return out
 
 
-def _subtask_matrix(fam_df: pd.DataFrame, measure: str):
-    """(subtask x scale) matrix of subtask means of raw values."""
-    key = fam_df["benchmark"].astype(str) + "/" + fam_df["subtask"].astype(str)
-    cells = fam_df.assign(_k=key).groupby(["_k", "scale_b"])[measure]
-    tab = (cells.mean().where(cells.count() >= MIN_VALID_OBS)
-           .unstack("scale_b").dropna(how="all"))
-    return tab.index.to_numpy(), tab.columns.to_numpy(dtype=float), tab.to_numpy()
+def _with(fit, extra: dict):
+    return None if fit is None else {**fit, **extra}
+
+
+def _scale_key(scale: float) -> str:
+    return f"{scale:g}"
+
+
+def _composition(present: dict, benchmarks: list) -> dict:
+    """Which benchmarks enter the pooled mean at each scale (``present``: scale -> names)."""
+    by_scale = {_scale_key(sc): names for sc, names in sorted(present.items())}
+    counts = {k: len(v) for k, v in by_scale.items()}
+    return dict(benchmarks_by_scale=by_scale, n_benchmarks_by_scale=counts,
+                n_benchmarks_in_family=len(benchmarks),
+                composition_varies=any(len(v) != len(benchmarks) for v in by_scale.values()))
+
+
+def _subtask_arrays(fam_df: pd.DataFrame, measure: str) -> dict:
+    """Per benchmark: scales and (subtask x scale) sums / counts of per-question
+    normalized values; every cell with at least one question is kept.
+    ``fam_df`` must come from ``_normalized``."""
+    col = measure + "_norm"
+    scales = np.sort(fam_df["scale_b"].unique()).astype(float)
+    out = {}
+    for bench, bdf in fam_df.groupby("benchmark", sort=True):
+        if (bdf.groupby("question_id")["subtask"].nunique() > 1).any():
+            raise ValueError("a question has more than one subtask")
+        per_q = (bdf.assign(subtask=bdf["subtask"].astype(str))
+                 .groupby(["subtask", "scale_b", "question_id"])[col].mean()
+                 .dropna().reset_index())
+        cells = per_q.groupby(["subtask", "scale_b"])[col].agg(["sum", "count"])
+        if cells.empty:
+            continue
+        sums = cells["sum"].unstack("scale_b").reindex(columns=scales).fillna(0.0)
+        counts = cells["count"].unstack("scale_b").reindex(columns=scales).fillna(0.0)
+        out[str(bench)] = dict(sums=sums.to_numpy(), counts=counts.to_numpy(float),
+                               n_questions=int(per_q.groupby("subtask")["question_id"]
+                                               .nunique().loc[sums.index].sum()),
+                               scales=scales)
+    return out
+
+
+def _replicate_curve(arrays: dict, rng):
+    """Pooled equal-weight curve over scales; ``rng=None`` uses the sample itself.
+
+    Each benchmark's subtasks are resampled on their own (stratified)."""
+    curves = []
+    scales = None
+    for bench in sorted(arrays):
+        a = arrays[bench]
+        scales = a["scales"]
+        n_sub = a["sums"].shape[0]
+        idx = np.arange(n_sub) if rng is None else rng.integers(0, n_sub, size=n_sub)
+        total, count = a["sums"][idx].sum(axis=0), a["counts"][idx].sum(axis=0)
+        with np.errstate(all="ignore"):
+            curves.append(np.where(count > 0, total / count, np.nan))
+    with np.errstate(all="ignore"):
+        pooled = np.nanmean(np.vstack(curves), axis=0)
+    return scales, pooled
+
+
+def _bootstrap_composition(arrays: dict) -> dict:
+    """Benchmarks with any question at each scale in the full sample."""
+    if not arrays:
+        return dict(benchmarks_by_scale={}, n_benchmarks_by_scale={},
+                    composition_varies=False, common_mask=np.zeros(0, bool))
+    scales = next(iter(arrays.values()))["scales"]
+    present = {float(sc): sorted(b for b, a in arrays.items() if a["counts"][:, i].sum() > 0)
+               for i, sc in enumerate(scales)}
+    comp = _composition(present, list(arrays))
+    comp["common_mask"] = np.array([len(present[float(sc)]) == len(arrays) for sc in scales])
+    return comp
 
 
 def subtask_bootstrap(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
                       seed: int = DEFAULT_SEED) -> list:
     rng = np.random.default_rng(seed)
+    df = _normalized(df)
     out = []
     for m in MEASURES:
         for fam, fdf in df.groupby("family", sort=True):
-            _, scales, mat = _subtask_matrix(fdf, m)
-            n_sub = mat.shape[0]
+            arrays = _subtask_arrays(fdf, m)
+            by_bench = {b: int(a["sums"].shape[0]) for b, a in arrays.items()}
+            n_sub = sum(by_bench.values())
+            comp = _bootstrap_composition(arrays)
             n_valid = n_curv = n_curv_int = 0
+            n_valid_c = n_curv_c = 0
             for _ in range(n_boot if n_sub else 0):
-                draw = mat[rng.integers(0, n_sub, size=n_sub)]
-                with np.errstate(all="ignore"):
-                    curve = np.nanmean(draw, axis=0)
+                scales, curve = _replicate_curve(arrays, rng)
                 keep = np.isfinite(curve)
                 fit = fit_quadratic(scales[keep], curve[keep])
-                if fit is None:
-                    continue
-                n_valid += 1
-                if np.sign(fit["b2"]) == EXPECTED_SIGN[m]:
-                    n_curv += 1
-                    n_curv_int += int(fit["interior"])
+                if fit is not None:
+                    n_valid += 1
+                    if np.sign(fit["b2"]) == EXPECTED_SIGN[m]:
+                        n_curv += 1
+                        n_curv_int += int(fit["interior"])
+                if comp["composition_varies"]:
+                    keep_c = keep & comp["common_mask"]
+                    fit_c = fit_quadratic(scales[keep_c], curve[keep_c])
+                    if fit_c is not None:
+                        n_valid_c += 1
+                        n_curv_c += int(np.sign(fit_c["b2"]) == EXPECTED_SIGN[m])
             out.append(dict(
-                family=fam, measure=m, n_subtasks=int(n_sub), n_boot=n_boot,
+                family=fam, measure=m, n_subtasks=n_sub, n_boot=n_boot,
+                benchmarks_by_scale=comp["benchmarks_by_scale"],
+                n_benchmarks_by_scale=comp["n_benchmarks_by_scale"],
+                composition_varies=comp["composition_varies"],
+                n_subtasks_by_benchmark=by_bench,
+                n_questions_counted=int(sum(a["n_questions"] for a in arrays.values())),
+                outcome_scale=BOOTSTRAP_OUTCOME_SCALE, stratified_by="benchmark",
                 n_valid=n_valid,
                 frac_expected_curvature=(n_curv / n_valid if n_valid else None),
                 frac_expected_curvature_interior=(
-                    n_curv_int / n_valid if n_valid else None)))
+                    n_curv_int / n_valid if n_valid else None),
+                n_valid_common_scales=(n_valid_c if comp["composition_varies"] else None),
+                frac_expected_curvature_common_scales=(
+                    n_curv_c / n_valid_c if n_valid_c else None)))
     return out
 
 
@@ -176,12 +295,20 @@ def build_report(df: pd.DataFrame, n_boot: int = DEFAULT_N_BOOT,
         if not need <= set(df.columns):
             raise ValueError(f"means input needs columns {sorted(need)}")
         means, boot = df, []
-    return {"config": {"n_boot": n_boot, "seed": seed},
+    return {"config": {"n_boot": n_boot, "seed": seed, "decimals": table4.DEFAULT_DECIMALS, "min_scales": MIN_SCALES,
+                       "bootstrap_stratified_by": "benchmark",
+                       "bootstrap_outcome_scale": BOOTSTRAP_OUTCOME_SCALE},
             "fits": fits_from_means(means), "subtask_bootstrap": boot}
 
 
 def _f(x, nd=3) -> str:
     return "NA" if x is None else f"{x:.{nd}f}"
+
+
+def _pool_mark(row: dict) -> str:
+    if row.get("sensitivity"):
+        return " (sensitivity: common scales)"
+    return " (*)" if row.get("composition_varies") else ""
 
 
 def render_markdown(report: dict) -> str:
@@ -193,32 +320,42 @@ def render_markdown(report: dict) -> str:
              "|---|---|---|---|---|---|---|---|---|"]
     for r in report["fits"]:
         f = r["fit"]
+        name = r["benchmark"] + _pool_mark(r)
         if f is None:
-            lines.append(f"| {r['measure']} | {r['family']} | {r['benchmark']} "
-                         "| NA (<3 scales) | | | | | |")
+            lines.append(f"| {r['measure']} | {r['family']} | {name} "
+                         f"| NA ({r.get('note') or '<3 scales'}) | | | | | |")
             continue
         lines.append(
-            f"| {r['measure']} | {r['family']} | {r['benchmark']} | "
+            f"| {r['measure']} | {r['family']} | {name} | "
             f"{_f(f['b2'])} | {_f(f['turning_point_b'], 2)} | {f['interior']} | "
             f"{_f(f['slope_smallest'])} | {_f(f['slope_largest'])} | "
             f"{f['expected_sign']} |")
+    if any(r.get("composition_varies") for r in report["fits"]):
+        lines += ["", "(*) Pooled curve whose benchmark composition varies across scales "
+                  "(see `n_benchmarks_by_scale`): curvature can be compositional. "
+                  f"`{COMMON_SCALE_BENCHMARK}` (sensitivity) refits the pool on the "
+                  "scales shared by all benchmarks of the family."]
     if report["subtask_bootstrap"]:
         lines += ["", "## Subtask bootstrap", "",
+                  f"Stratified by benchmark; outcome: {BOOTSTRAP_OUTCOME_SCALE}.", "",
                   "| measure | family | subtasks | valid reps | frac expected "
-                  "curvature | frac expected curvature and interior |",
-                  "|---|---|---|---|---|---|"]
+                  "curvature | frac expected curvature and interior | "
+                  "frac expected curvature, common scales |",
+                  "|---|---|---|---|---|---|---|"]
         for b in report["subtask_bootstrap"]:
             lines.append(
                 f"| {b['measure']} | {b['family']} | {b['n_subtasks']} | "
                 f"{b['n_valid']}/{b['n_boot']} | "
                 f"{_f(b['frac_expected_curvature'])} | "
-                f"{_f(b['frac_expected_curvature_interior'])} |")
+                f"{_f(b['frac_expected_curvature_interior'])} | "
+                f"{_f(b.get('frac_expected_curvature_common_scales'))}"
+                f"{' (*)' if b.get('composition_varies') else ''} |")
     return "\n".join(lines) + "\n"
 
 
 def write_outputs(report: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / "scale_fits.json").write_text(json.dumps(report, indent=2))
+    (out / "scale_fits.json").write_text(dumps_strict(report))
     (out / "scale_fits.md").write_text(render_markdown(report))
 
 

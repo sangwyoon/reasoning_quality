@@ -93,7 +93,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except json.JSONDecodeError:
                     continue
@@ -166,6 +166,7 @@ def process_paraphrase(client, model, row, idx, output_path,
             failure, paraphrased_reasoning = e, None
 
     error = None
+    error_kind = None
     try:
         if cot_record.get("error") is not None:
             raise ValueError(f"CoT record has an error: {cot_record['error']}")
@@ -189,7 +190,8 @@ def process_paraphrase(client, model, row, idx, output_path,
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         mc_info = {}
         probs = None
         predicted = None
@@ -222,6 +224,7 @@ def process_paraphrase(client, model, row, idx, output_path,
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -303,21 +306,21 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
         return
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = []
+        futures = {}
         for idx, row, choices, correct_label, cot_rec in pending:
-            futures.append(executor.submit(
+            futures[executor.submit(
                 process_paraphrase,
                 client, model, row, idx, output_path,
                 cot_rec, choices, correct_label,
                 num_paraphrase, seed, paraphrase_mode,
                 mask_ratio, protect_latex,
-            ))
+            )] = f"gpqa_{idx}"
 
-        for _ in tqdm(as_completed(futures), total=len(futures), desc=mode_label):
-            pass
+        failed = measures.drain_futures(futures, mode_label)
 
     print(f"\nDone! Processed: {len(pending)}")
     print(f"Results saved to: {output_path}")
+    measures.exit_on_failures(failed)
 
 
 def main():

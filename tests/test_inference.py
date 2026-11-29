@@ -57,6 +57,15 @@ def test_confidence_adjustment_keeps_common_question_composition():
     assert result['n_rows'] == 29*4
 
 
+def test_pooled_confidence_fit_uses_per_benchmark_scale_sets():
+    a = fixture_data()
+    b = fixture_data().assign(benchmark='b2', question_id=lambda d: 'x' + d['question_id'])
+    b = b[b['scale_b'] != 27.]
+    result = confidence_fit(pd.concat([a, b]), 'necessity', 4)
+    assert result['n_items'] == 60
+    assert result['n_rows'] == 30*4 + 30*3
+
+
 def test_main_writes_confidence_adjustment_json(tmp_path):
     import json
     from analysis import inference
@@ -76,3 +85,106 @@ def test_confidence_adjustment_csv_interval_is_numeric(tmp_path):
                     '--outcomes', 'necessity'])
     written = pd.read_csv(tmp_path / 'out' / 'confidence_adjustment.csv')
     assert 'np.float64' not in written.loc[0, 'ci95']
+
+
+def multi_subtask_data(n_sub=8, n_q=6, seed=11):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for t in range(n_sub):
+        sub_effect = rng.normal(0, .1)
+        for i in range(n_q):
+            for size in [1., 3., 9., 27.]:
+                s = np.log(size)
+                rows.append(dict(family='f', benchmark=f'b{t % 2}', subtask=f'sub{t}',
+                    question_id=f'{t}-{i}', scale_b=size,
+                    necessity=sub_effect + .6*s - .09*s*s + rng.normal(0, .05),
+                    robustness=sub_effect - .6*s + .09*s*s + rng.normal(0, .05),
+                    logp_gold_q=-rng.uniform(.1, 3), log_trace_len=rng.uniform(2, 5)))
+    return pd.DataFrame(rows)
+
+
+def _strict_json(path):
+    import json
+
+    def refuse(token):
+        raise AssertionError(f'non-standard JSON constant {token}')
+    return json.loads(path.read_text(), parse_constant=refuse)
+
+
+def test_defaults_run_endpoint_and_confidence_control_and_record_them(tmp_path):
+    from analysis import inference
+    path = tmp_path / 'items.csv'
+    multi_subtask_data().to_csv(path, index=False)
+    assert inference.main(['--input', str(path), '--out', str(tmp_path / 'out'),
+                           '--outcomes', 'necessity']) == 0
+    report = _strict_json(tmp_path / 'out' / 'inference.json')
+    pooled = next(r for r in report['mixed_effects']
+                  if r['benchmark'] == 'pooled' and r['subset'] == 'full')
+    test = pooled['endpoint_test']
+    assert len(test['endpoints']) == 2
+    assert test['df'] is None and test['reference'] == 'normal'
+    assert report['confidence_adjustment'] and 'beta2' in report['confidence_adjustment'][0]
+    cfg = report['config']
+    assert cfg['endpoint_df'] is None and cfg['endpoint_df_reference'] == 'normal'
+    assert cfg['spline_df'] == inference.DEFAULT_SPLINE_DF
+    assert cfg['min_valid'] == inference.DEFAULT_MIN_VALID
+    assert report['confidence_adjustment'][0]['se_convention']
+
+
+def test_finite_endpoint_df_is_reported_as_t():
+    result = endpoint_test(np.array([1., -.25]), np.eye(2) * .001, 0, 4, 'necessity', 40)
+    assert result['df'] == 40.0 and result['reference'] == 't'
+    inf = endpoint_test(np.array([1., -.25]), np.eye(2) * .001, 0, 4, 'necessity', float('inf'))
+    assert inf['df'] is None and inf['reference'] == 'normal'
+
+
+def test_rank_deficient_confidence_design_is_rejected():
+    data = fixture_data()
+    data['log_trace_len'] = 2 * np.log(data['scale_b'])
+    with pytest.raises(ValueError, match='rank'):
+        confidence_fit(data, 'necessity', 4)
+
+
+def test_confidence_fit_records_design_rank_and_se_convention():
+    result = confidence_fit(fixture_data(), 'necessity', 4)
+    assert result['design_rank'] == result['design_columns']
+    assert 'LSDV' in result['se_convention']
+
+
+def test_mixed_fit_captures_repeated_warnings():
+    import warnings
+    from statsmodels.regression.mixed_linear_model import MixedLM
+    from analysis import inference
+    cells = subtask_means(multi_subtask_data(), 'necessity')
+    original = MixedLM.fit
+
+    def noisy(self, *args, **kwargs):
+        for _ in range(2):
+            warnings.warn('repeat-me', UserWarning)
+        return original(self, *args, **kwargs)
+    MixedLM.fit = noisy
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('default')
+            result = inference.mixed_fit(cells, 'necessity', float('inf'))
+    finally:
+        MixedLM.fit = original
+    assert result['warnings'].count('repeat-me') == 2
+
+
+def test_min_valid_is_tied_to_function_default_and_threads_through():
+    import inspect
+    from analysis import inference
+    assert inspect.signature(subtask_means).parameters['min_valid'].default == inference.DEFAULT_MIN_VALID
+    report = inference.build_report(multi_subtask_data(), outcomes=('necessity',), min_valid=100)
+    assert report['config']['min_valid'] == 100
+    assert not [r for r in report['mixed_effects'] if 'endpoint_test' in r]
+
+
+@pytest.mark.parametrize('bad', ['nan', '-inf', '0', '-1'])
+def test_endpoint_df_rejects_nan_and_nonpositive(tmp_path, bad):
+    from analysis import inference
+    path = tmp_path / 'items.csv'
+    fixture_data().to_csv(path, index=False)
+    with pytest.raises(SystemExit):
+        inference.main(['--input', str(path), '--out', str(tmp_path / 'o'), f'--endpoint-df={bad}'])

@@ -152,17 +152,14 @@ def remove_one_step(reasoning: str, seed_str):
     unchanged.
 
     Returns:
-        (reasoning_without_step, removed_index); ``(None, -1)`` only if the trace
-        has no step. Removing a single-step trace leaves its surrounding
-        whitespace, with no reasoning content; the item is not excluded.
+        (reasoning_without_step, removed_index); ``(None, -1)`` when the trace has
+        fewer than two steps (removing the only step would leave no reasoning, so
+        the condition is undefined for that item).
     """
     spans = step_spans(reasoning)
-    if not spans:
+    if len(spans) < 2:
         return None, -1
     idx = random.Random(seed_str).randint(0, len(spans) - 1)
-    if len(spans) == 1:
-        start, end = spans[0]
-        return reasoning[:start] + reasoning[end:], idx
     if idx + 1 < len(spans):
         start, end = spans[idx][0], spans[idx + 1][0]
     else:

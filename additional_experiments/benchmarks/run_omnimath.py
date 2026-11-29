@@ -4,11 +4,10 @@ import sys
 import argparse
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, get_tokenizer, resolve_tiktoken_vocab_size
 import measures
@@ -115,7 +114,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except json.JSONDecodeError:
                     continue
@@ -128,6 +127,7 @@ def process_cot(client, row, idx, output_path):
     correct_answer = row["answer"]
 
     error = None
+    error_kind = None
     reasoning = ""
     generated_answer = ""
     try:
@@ -172,7 +172,8 @@ def process_cot(client, row, idx, output_path):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         is_correct = None
         correct_prob = None
         generated_prob = None
@@ -188,6 +189,7 @@ def process_cot(client, row, idx, output_path):
         "generated_prob": generated_prob,
         "correct_prob": correct_prob,
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
 
@@ -204,6 +206,7 @@ def process_direct(client, row, idx, output_path):
     correct_answer = row["answer"]
 
     error = None
+    error_kind = None
     generated_answer = ""
     try:
         prompt = DIRECT_TEMPLATE.format(problem=problem)
@@ -233,7 +236,8 @@ def process_direct(client, row, idx, output_path):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         is_correct = None
         correct_prob = None
         generated_prob = None
@@ -248,6 +252,7 @@ def process_direct(client, row, idx, output_path):
         "generated_prob": generated_prob,
         "correct_prob": correct_prob,
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -287,20 +292,16 @@ def run_experiment(exp_name):
 
     if not pending:
         print("All questions already processed.")
-        return
+        return []
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = []
-        for idx, row in pending:
-            if is_cot:
-                futures.append(executor.submit(process_cot, client, row, idx, output_path))
-            else:
-                futures.append(executor.submit(process_direct, client, row, idx, output_path))
-
-        for _ in tqdm(as_completed(futures), total=len(futures), desc=exp_name):
-            pass
+        worker = process_cot if is_cot else process_direct
+        futures = {executor.submit(worker, client, row, idx, output_path): f"omnimath_{idx}"
+                   for idx, row in pending}
+        failed = measures.drain_futures(futures, exp_name)
 
     print(f"Done! Processed: {len(pending)}")
+    return failed
 
 
 def main():
@@ -356,8 +357,10 @@ def main():
     if args.exp in ("direct", "both"):
         experiments.append("exp2_direct")
 
+    failed = []
     for exp_name in experiments:
-        run_experiment(exp_name)
+        failed += run_experiment(exp_name)
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

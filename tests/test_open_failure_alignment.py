@@ -50,7 +50,10 @@ def test_kl_metric_failures_write_error_row(name, failure, tmp_path, monkeypatch
     assert result["kl_oh_cot"] is None
     assert result["js_cot_cotm"] is None
     assert json.loads(output.read_text())["error"] == result["error"]
-    assert module.load_completed_ids(output) == set()
+    # A zero reference probability is a deterministic rejection and counts as
+    # completed (counted per error_kind downstream); other failures are retried.
+    expected = {result["question_id"]} if result.get("error_kind") == "zero_tail_mass" else set()
+    assert module.load_completed_ids(output) == expected
 
 
 @pytest.mark.parametrize("failure", ["zero", "different_prefix"])
@@ -74,9 +77,10 @@ def test_gsm_necessity_metric_failure_is_recorded(failure, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("name", RUNNERS)
-def test_single_step_removal_is_measured_as_empty_condition(name, tmp_path, monkeypatch):
+def test_single_step_removal_is_undefined_not_measured(name, tmp_path, monkeypatch):
     module = importlib.import_module(name)
     monkeypatch.setattr(module, "VOCAB_SIZE", 10)
+    monkeypatch.setattr(module, "remove_one_step", lambda reasoning, seed: (None, -1))
     seen = []
 
     def teacher_force(_client, messages, _gold):
@@ -85,9 +89,9 @@ def test_single_step_removal_is_measured_as_empty_condition(name, tmp_path, monk
 
     monkeypatch.setattr(module, "teacher_force", teacher_force)
     result = module.process_kl(None, item(name), 0, tmp_path / "metrics.jsonl", {"reasoning": "one step"})
-    assert seen.count("") == 2  # intact and masked step-removed conditions
+    assert "" not in seen and len(seen) == 4  # no empty trace; cot, cot_m, dup, dup_m
     assert result.get("error") is None
-    assert result["js_sm_smm"] == 0
+    assert result["sm_defined"] is False and result["js_sm_smm"] is None
 
 
 @pytest.mark.parametrize("name", ["run_math_test", "run_math_qwen3", "run_omnimath_kl"])

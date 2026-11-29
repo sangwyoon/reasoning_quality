@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.stats import f
+from analysis.jsonutil import dumps_strict
 
 ICC_TYPES = ('ICC2_1', 'ICC2_k', 'ICC3_1', 'ICC3_k')
 EDITS = ('meaning_preserving', 'meaning_breaking')
@@ -197,7 +198,7 @@ def main(argv=None):
         sd_unit=args.sd_unit, sd_ddof=args.sd_ddof, expected_steps=args.expected_steps)
     report['input_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
     output = Path(args.out); output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
+    output.write_text(dumps_strict(report)+'\n')
     return 0
 
 

@@ -25,6 +25,8 @@ Design
   from which N is built are available to the predictor; their difference
   (which is N) is not a separate column, though an additive model over both can
   represent it.
+* ``B*`` is the reviewer-requested headline baseline; ``B`` is secondary.
+  Both are labelled in the report and in ``gains.csv`` (``baseline_role``).
 * Gains are differences in mean held-out log loss, in bits per prediction
   (nats / ln 2): dN|R = L(base+R) - L(base+N+R), dR|N = L(base+N) -
   L(base+N+R), plus the marginal and joint gains.
@@ -67,6 +69,8 @@ from typing import Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from analysis.jsonutil import dumps_strict
+
 LN2 = math.log(2.0)
 PROB_EPS = 1e-6
 
@@ -79,6 +83,14 @@ DEFAULT_INNER_FOLDS = 5
 DEFAULT_N_BOOT = 2000
 DEFAULT_N_SPLITS = 50
 CI_LEVEL = 95.0
+MAX_ITER = 5000
+PENALTY = "l2"
+SPLINE_KNOTS = "uniform"
+SPLINE_EXTRAPOLATION = "constant"
+BOOTSTRAP_SEED_OFFSET = 7919
+REFIT_SEED_OFFSET = 1
+HEADLINE_BASELINE = "B*"
+BASELINE_ROLES = {"B*": "reviewer_requested_headline", "B": "secondary"}
 
 REQUIRED_COLUMNS = (
     "question_id", "model", "family", "benchmark", "log_size", "log_trace_len",
@@ -135,6 +147,15 @@ def gain_definitions() -> dict:
     return defs
 
 
+def baseline_of(name: str) -> str:
+    """Baseline block ('B' or 'B*') a model / gain name belongs to."""
+    return "B*" if name.startswith("B*") else "B"
+
+
+def baseline_role(name: str) -> str:
+    return BASELINE_ROLES[baseline_of(name)]
+
+
 def load_records(path) -> pd.DataFrame:
     path = Path(path)
     if path.suffix == ".parquet":
@@ -152,7 +173,16 @@ def prepare(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     n_total = len(df)
     data = df.loc[df["y"].notna()].copy()
     n_y_defined = len(data)
+    if not set(data["y"].unique()) <= {0, 1}:
+        raise ValueError("y must be binary (0/1) where defined")
     feature_cols = [c for c in REQUIRED_COLUMNS if c not in ("y",)]
+    numeric = [c for c in feature_cols
+               if c not in ("question_id", "model", "family", "benchmark")]
+    infinite = [c for c in numeric
+                if np.isinf(pd.to_numeric(data[c], errors="coerce").to_numpy(dtype=float)).any()]
+    if infinite:
+        raise ValueError(f"non-finite (inf) values in feature columns: {infinite}; "
+                         "fix or drop these rows upstream (NaN rows are dropped and counted)")
     data = data.dropna(subset=feature_cols)
     data["y"] = data["y"].astype(int)
     data["question_id"] = (data["benchmark"].astype(str) + ":"
@@ -195,7 +225,8 @@ def _make_pipeline(spline_cols, linear_cols, cat_cols, C, cfg: Config):
     if spline_cols:
         spl = Pipeline([
             ("spline", SplineTransformer(n_knots=cfg.n_knots, degree=cfg.degree,
-                                         knots="uniform", extrapolation="constant",
+                                         knots=SPLINE_KNOTS,
+                                         extrapolation=SPLINE_EXTRAPOLATION,
                                          include_bias=False)),
             ("scale", StandardScaler()),
         ])
@@ -206,7 +237,7 @@ def _make_pipeline(spline_cols, linear_cols, cat_cols, C, cfg: Config):
         parts.append(("cat", OneHotEncoder(handle_unknown="ignore"), list(cat_cols)))
     return Pipeline([
         ("features", ColumnTransformer(parts, remainder="drop")),
-        ("logit", LogisticRegression(C=C, max_iter=5000)),
+        ("logit", LogisticRegression(C=C, max_iter=MAX_ITER)),
     ])
 
 
@@ -220,21 +251,28 @@ def per_row_logloss(y, p) -> np.ndarray:
     return -(y * np.log(p) + (1 - y) * np.log(1 - p))
 
 
-def select_c(train: pd.DataFrame, spec, cfg: Config) -> float:
-    """Choose C by inner grouped CV (groups = question_id) on train only."""
+def select_c(train: pd.DataFrame, spec, cfg: Config, details=None) -> float:
+    """Choose C by inner grouped CV (groups = question_id) on train only.
+
+    ``details`` (optional dict) receives ``inner_folds_usable``: the number of inner
+    folds whose training part has both outcome classes (the folds actually scored)."""
     from sklearn.model_selection import GroupKFold
 
     sp, li, ca = (_varying(train, c) for c in spec)
     groups = train["question_id"].to_numpy()
     n_folds = min(cfg.inner_folds, len(set(groups)))
     folds = list(GroupKFold(n_splits=n_folds).split(train, groups=groups))
+    usable = [(tr, va) for tr, va in folds if train.iloc[tr]["y"].nunique() == 2]
+    if not usable:
+        raise ValueError("cannot choose C: no inner fold has both outcome classes in its "
+                         "training part (too few questions or too rare an outcome)")
+    if details is not None:
+        details["inner_folds_usable"] = len(usable)
     best_c, best_loss = None, np.inf
     for C in cfg.c_grid:
         losses = []
-        for tr, va in folds:
+        for tr, va in usable:
             a, b = train.iloc[tr], train.iloc[va]
-            if a["y"].nunique() < 2:
-                continue
             pipe = _make_pipeline(sp, li, ca, C, cfg).fit(a, a["y"])
             losses.append(per_row_logloss(b["y"], pipe.predict_proba(b)[:, 1]))
         score = float(np.mean(np.concatenate(losses)))
@@ -243,10 +281,24 @@ def select_c(train: pd.DataFrame, spec, cfg: Config) -> float:
     return float(best_c)
 
 
-def fit_predict(train: pd.DataFrame, test: pd.DataFrame, spec, cfg: Config):
-    C = select_c(train, spec, cfg)
+def fitted_knots(pipe, spline_cols: Sequence[str]) -> dict:
+    """Base knot positions (``n_knots`` per feature) of a fitted pipeline."""
+    spl = pipe.named_steps["features"].named_transformers_["spline"].named_steps["spline"]
+    degree = spl.degree
+    return {c: [float(k) for k in b.t[degree:len(b.t) - degree]]
+            for c, b in zip(spline_cols, spl.bsplines_)}
+
+
+def c_on_grid_edge(C: float, grid: Sequence[float]) -> bool:
+    return bool(C == min(grid) or C == max(grid))
+
+
+def fit_predict(train: pd.DataFrame, test: pd.DataFrame, spec, cfg: Config, details=None):
+    C = select_c(train, spec, cfg, details)
     sp, li, ca = (_varying(train, c) for c in spec)
     pipe = _make_pipeline(sp, li, ca, C, cfg).fit(train, train["y"])
+    if details is not None:
+        details["knots"] = fitted_knots(pipe, sp)
     return pipe.predict_proba(test)[:, 1], C
 
 
@@ -255,13 +307,17 @@ def run_split(data: pd.DataFrame, seed: int, cfg: Config) -> dict:
     train_ids, test_ids = split_questions(data["question_id"], seed, cfg.test_frac)
     in_test = data["question_id"].isin(set(test_ids))
     train, test = data.loc[~in_test], data.loc[in_test].reset_index(drop=True)
-    losses, chosen = {}, {}
+    losses, chosen, knots, usable = {}, {}, {}, {}
     for name, spec in model_specs().items():
-        p, C = fit_predict(train, test, spec, cfg)
+        details = {}
+        p, C = fit_predict(train, test, spec, cfg, details)
         losses[name] = per_row_logloss(test["y"], p)
         chosen[name] = C
+        knots[name] = details["knots"]
+        usable[name] = details["inner_folds_usable"]
     return {"train_ids": train_ids, "test_ids": test_ids, "train": train,
-            "test": test, "losses": losses, "chosen_c": chosen}
+            "test": test, "losses": losses, "chosen_c": chosen, "knots": knots,
+            "inner_folds_usable": usable}
 
 
 def resample_question_indices(n_questions: int, n_boot: int,
@@ -297,7 +353,8 @@ def gains_with_ci(question_ids, losses: Mapping[str, np.ndarray], n_boot: int,
     for name, (small, large) in gain_definitions().items():
         diff = (losses[small] - losses[large]) / LN2
         reps = cluster_bootstrap_means(question_ids, diff, idx)
-        out[name] = {"gain_bits": float(diff.mean()), "ci95": _ci(reps)}
+        out[name] = {"gain_bits": float(diff.mean()), "ci95": _ci(reps),
+                     "baseline": baseline_of(name), "baseline_role": baseline_role(name)}
     return out
 
 
@@ -308,7 +365,7 @@ def point_gains(losses: Mapping[str, np.ndarray]) -> dict:
 
 def refit_summary(data: pd.DataFrame, cfg: Config) -> dict:
     """Repeat split + fit over ``cfg.n_splits`` seeds; summarise the gains."""
-    rows = [point_gains(run_split(data, cfg.seed + 1 + s, cfg)["losses"])
+    rows = [point_gains(run_split(data, cfg.seed + REFIT_SEED_OFFSET + s, cfg)["losses"])
             for s in range(cfg.n_splits)]
     frame = pd.DataFrame(rows)
     summary = {}
@@ -340,7 +397,7 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
                  skip_refit: bool = False) -> tuple[dict, dict]:
     split = run_split(data, cfg.seed, cfg)
     test, train, losses = split["test"], split["train"], split["losses"]
-    rng = np.random.default_rng(cfg.seed + 7919)
+    rng = np.random.default_rng(cfg.seed + BOOTSTRAP_SEED_OFFSET)
     qids = test["question_id"].to_numpy()
 
     per_family = {str(fam): subset_gains(sub, losses, cfg.n_boot, rng)
@@ -362,12 +419,27 @@ def build_report(data: pd.DataFrame, info: dict, cfg: Config,
             "train_questions": len(split["train_ids"]),
             "test_questions": len(split["test_ids"]),
         },
+        "settings": {
+            "prob_eps": PROB_EPS, "ci_level": CI_LEVEL,
+            "bootstrap_seed_offset": BOOTSTRAP_SEED_OFFSET,
+            "bootstrap_seed": cfg.seed + BOOTSTRAP_SEED_OFFSET,
+            "refit_seed_offset": REFIT_SEED_OFFSET,
+            "refit_seeds": [cfg.seed + REFIT_SEED_OFFSET + k for k in range(cfg.n_splits)],
+            "spline_knots": SPLINE_KNOTS, "spline_extrapolation": SPLINE_EXTRAPOLATION,
+            "penalty": PENALTY, "max_iter": MAX_ITER,
+            "headline_baseline": HEADLINE_BASELINE, "baseline_roles": BASELINE_ROLES,
+            "fitted_knots": split["knots"],
+        },
+        "chosen_c_on_grid_edge": {n: c_on_grid_edge(c, cfg.c_grid)
+                                  for n, c in split["chosen_c"].items()},
         "prevalence": {
+            "train": float(train["y"].mean()), "heldout": float(test["y"].mean()),
             "overall": float(data["y"].mean()),
             "per_family": {str(k): float(v) for k, v in
                            data.groupby("family")["y"].mean().items()},
         },
         "chosen_c": split["chosen_c"],
+        "inner_folds_usable": split["inner_folds_usable"],
         "absolute_log_loss": {
             n: {"nats": float(l.mean()), "bits": float(l.mean() / LN2)}
             for n, l in losses.items()
@@ -395,18 +467,25 @@ def render_markdown(report: dict) -> str:
           f"test: {n['test_rows']} rows / {n['test_questions']} questions",
           f"- splines: n_knots={c['n_knots']}, degree={c['degree']}; "
           f"seed={c['seed']}; bootstrap reps={c['n_boot']}",
-          f"- prevalence of y: {report['prevalence']['overall']:.4f}", ""]
+          f"- prevalence of y: {report['prevalence']['overall']:.4f} (train "
+          f"{report['prevalence']['train']:.4f}, held-out {report['prevalence']['heldout']:.4f})",
+          f"- penalty {report['settings']['penalty']}, max_iter {report['settings']['max_iter']}, "
+          f"prob clip eps {report['settings']['prob_eps']:g}, spline extrapolation "
+          f"{report['settings']['spline_extrapolation']}, CI level {report['settings']['ci_level']:g}",
+          "- B* is the reviewer-requested B* headline baseline; B is secondary", ""]
     L += ["| family | prevalence |", "|---|---|"]
     L += [f"| {k} | {v:.4f} |" for k, v in report["prevalence"]["per_family"].items()]
     L += ["", "## Chosen C and held-out log loss", "",
-          "| model | C | loss (nats) | loss (bits) |", "|---|---|---|---|"]
+          "| model | C | C on grid edge | loss (nats) | loss (bits) |", "|---|---|---|---|---|"]
     for m, v in report["absolute_log_loss"].items():
-        L.append(f"| {m} | {report['chosen_c'][m]} | {v['nats']:.4f} | {v['bits']:.4f} |")
+        L.append(f"| {m} | {report['chosen_c'][m]} | {report['chosen_c_on_grid_edge'][m]} | "
+                 f"{v['nats']:.4f} | {v['bits']:.4f} |")
     L += ["", "## (a) Gains, conditional on the fitted predictor "
           "(cluster bootstrap over held-out questions)", "",
           "| gain | bits/prediction | 95% CI |", "|---|---|---|"]
     for k, v in report["conditional_on_fitted_predictor"]["gains"].items():
-        L.append(f"| {k} | {v['gain_bits']:.4f} | [{v['ci95'][0]:.4f}, {v['ci95'][1]:.4f}] |")
+        tag = " (reviewer-requested B* headline)" if v["baseline"] == HEADLINE_BASELINE else ""
+        L.append(f"| {k}{tag} | {v['gain_bits']:.4f} | [{v['ci95'][0]:.4f}, {v['ci95'][1]:.4f}] |")
     if "refit_over_random_splits" in report:
         r = report["refit_over_random_splits"]
         L += ["", f"## (b) Gains, refit over {r['n_splits']} random question splits", "",
@@ -435,11 +514,16 @@ def render_markdown(report: dict) -> str:
 
 def write_outputs(report: dict, split: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / "split.json").write_text(json.dumps({
+    (out / "split.json").write_text(dumps_strict({
         "seed": report["config"]["seed"], "test_frac": report["config"]["test_frac"],
         "train_question_ids": split["train_ids"],
-        "heldout_question_ids": split["test_ids"]}, indent=2))
-    (out / "report.json").write_text(json.dumps(report, indent=2))
+        "heldout_question_ids": split["test_ids"]}))
+    (out / "report.json").write_text(
+        dumps_strict(report))
+    pd.DataFrame([dict(gain=k, baseline=v["baseline"], baseline_role=v["baseline_role"],
+                       gain_bits=v["gain_bits"], ci_lo=v["ci95"][0], ci_hi=v["ci95"][1])
+                  for k, v in report["conditional_on_fitted_predictor"]["gains"].items()]
+                 ).to_csv(out / "gains.csv", index=False)
     (out / "report.md").write_text(render_markdown(report))
 
 

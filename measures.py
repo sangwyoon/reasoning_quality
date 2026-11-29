@@ -17,9 +17,75 @@ import json
 import math
 import re
 import subprocess
+import sys
+import threading
+from concurrent.futures import Future, as_completed
 from pathlib import Path
 from fractions import Fraction
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+KIND_ZERO_TAIL_MASS = "zero_tail_mass"
+KIND_DUPLICATE_TOKEN_TEXT = "duplicate_token_text"
+KIND_INVALID_REFERENCE = "invalid_reference_probability"
+KIND_GOLD_OUTSIDE_LABEL_SET = "gold_outside_label_set"
+
+
+class MeasureError(ValueError):
+    """A measurement rejection with a machine-readable ``kind`` for per-condition counting."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def error_kind(exc: Optional[BaseException]) -> Optional[str]:
+    """Machine-readable kind of a ``MeasureError`` in the exception's cause chain, else None.
+
+    Follows ``__cause__`` (``raise X from Y``) first, then the implicit ``__context__`` only when
+    it is not suppressed (``raise X from None``), so an unrelated exception raised while a
+    ``MeasureError`` was being handled is not classified as that ``MeasureError``.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, MeasureError):
+            return exc.kind
+        seen.add(id(exc))
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+        elif not exc.__suppress_context__:
+            exc = exc.__context__
+        else:
+            exc = None
+    return None
+
+
+# Deterministic rejections: retrying the identical request gives the identical rejection.
+# Resume therefore counts them as completed (no re-sent requests, no duplicate error lines);
+# downstream analysis must count these records per ``error_kind`` rather than drop them.
+FINAL_ERROR_KINDS = frozenset({KIND_ZERO_TAIL_MASS, KIND_DUPLICATE_TOKEN_TEXT})
+
+
+def is_final_error(record: Mapping[str, Any]) -> bool:
+    """True for an error record whose ``error_kind`` is a deterministic rejection."""
+    return record.get("error") is not None and record.get("error_kind") in FINAL_ERROR_KINDS
+
+
+def is_completed_record(record: Mapping[str, Any]) -> bool:
+    """Resume predicate: error-free, or a final (deterministic) rejection."""
+    return record.get("error") is None or is_final_error(record)
+
+
+def describe_exception(exc: BaseException) -> str:
+    """``"Type: message"`` (just ``"Type"`` when the message is empty); never an empty string."""
+    message = str(exc)
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
+def answer_failure_message(condition: Optional[str], cause: Optional[BaseException] = None) -> str:
+    """Error text for a failed answer-distribution request, with the cause when known."""
+    message = f"answer distribution failed for condition {condition!r}"
+    return f"{message}: {describe_exception(cause)}" if cause is not None else message
+
 
 # Number of top logprobs requested for single-token multiple-choice answers.
 MC_TOP_LOGPROBS = 200
@@ -111,7 +177,9 @@ def topk_distribution(items: Iterable[Any], vocab_size: int) -> tuple[dict[str, 
     for item in items:
         token, logprob = _item_fields(item)
         if token in distribution:
-            raise ValueError("duplicate returned token text; distinct vocabulary entries require distinct identities")
+            raise MeasureError(
+                "duplicate returned token text; distinct vocabulary entries require distinct identities",
+                KIND_DUPLICATE_TOKEN_TEXT)
         if math.isnan(logprob) or logprob > 0:
             raise ValueError("log probabilities must be nonpositive and not NaN")
         distribution[token] = math.exp(logprob)
@@ -202,13 +270,27 @@ def extract_choice_probs(
 
 
 def kl_onehot_choice(dist: Mapping[str, float], correct_label: str) -> float:
-    """NLL of the correct label (= KL(one-hot || dist))."""
-    return _positive_nll(dist.get(correct_label, 0.0))
+    """NLL of the correct label (= KL(one-hot || dist)).
+
+    A label absent from ``dist`` is a malformed item (kind ``gold_outside_label_set``, retryable);
+    a present label with probability exactly 0 is ``zero_tail_mass`` (deterministic, final).
+    """
+    if correct_label not in dist:
+        raise MeasureError(
+            f"correct label {correct_label!r} is not in the label set {sorted(dist)}",
+            KIND_GOLD_OUTSIDE_LABEL_SET)
+    return _positive_nll(dist[correct_label])
 
 
 def _positive_nll(probability: float) -> float:
+    """-log(probability); rejects anything outside (0, 1].
+
+    An exact-zero probability (a vanished tail mass) is reported with kind ``zero_tail_mass``.
+    """
     if not math.isfinite(probability) or not 0 < probability <= 1:
-        raise ValueError("reference probability must be positive and at most one; no NLL floor is applied")
+        kind = KIND_ZERO_TAIL_MASS if probability == 0 else KIND_INVALID_REFERENCE
+        raise MeasureError(
+            "reference probability must be positive and at most one; no NLL floor is applied", kind)
     return -math.log(probability)
 
 
@@ -375,15 +457,15 @@ _VOCAB_FAMILIES = (
     (("gemma-3",), 262144),
     (("gemma-2",), 256000),
     (("llama-3", "llama3"), 128256),
-    (("ministral", "mistral"), 131072),
+    (("ministral", "mistral-nemo"), 131072),
 )
 
 
 def resolve_vocab_size(model: str, explicit: Optional[int] = None) -> int:
     """``explicit`` if given, else the size of a known model family, else ValueError."""
     if explicit is not None:
-        if explicit <= 0:
-            raise ValueError(f"--vocab_size must be positive, got {explicit}")
+        if isinstance(explicit, bool) or explicit <= 0:
+            raise ValueError(f"--vocab_size must be a positive integer, got {explicit!r}")
         return explicit
     name = model.lower()
     for keys, size in _VOCAB_FAMILIES:
@@ -414,6 +496,8 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     p = Path(path)
     directory = p.parent if p.suffix in (".jsonl", ".json") and not p.is_dir() else p
     directory.mkdir(parents=True, exist_ok=True)
+    check_resume_config(directory, **{k: v for k, v in fields.items() if k in _RESUME_KEYS})
+    track_output(p if p.suffix == ".jsonl" else directory)
     config = dict(fields)
     config.setdefault("top_logprobs_requested", config.get("top_logprobs", MC_TOP_LOGPROBS))
     config["git_commit"] = git_commit_hash()
@@ -426,26 +510,43 @@ def write_run_config(path: Any, **fields: Any) -> Path:
     return out
 
 
-def check_mask_ratio(directory: Any, mask_ratio: float, n_probes: Optional[int] = None) -> None:
-    """Refuse to resume into perturbation results written with another ``mask_ratio``
-    (or, when given, another ``n_probes``).
+# Measurement settings that apply to every phase (CoT and direct included); results written
+# under another value cannot be resumed. mask_ratio / n_probes only concern the perturbation
+# phases and are checked by ``check_mask_ratio`` (CoT/direct outputs are reused across ratios).
+_RESUME_KEYS = ("top_logprobs", "vocab_size")
 
-    Call before ``write_run_config``, which replaces the recorded values.
+
+def check_resume_config(directory: Any, **expected: Any) -> None:
+    """ValueError if ``directory`` holds results whose recorded settings differ from ``expected``.
+
+    Only keys given with a value other than None are compared. A missing recorded
+    ``mask_ratio`` / ``n_probes`` counts as different; a missing ``top_logprobs`` /
+    ``vocab_size`` (configs written before they were recorded) is not a mismatch.
+    Without results or ``run_config.json`` nothing is checked.
     """
     directory = Path(directory)
     config = directory / "run_config.json"
     if not config.exists() or not any(p.stat().st_size for p in directory.glob("*.jsonl")):
         return
     recorded = json.loads(config.read_text())
-    previous = recorded.get("mask_ratio")
-    if previous != mask_ratio:
-        raise ValueError(
-            f"{directory} holds results produced with mask_ratio={previous}, not "
-            f"{mask_ratio}; move or delete them before running with another ratio")
-    if n_probes is not None and recorded.get("n_probes") != n_probes:
-        raise ValueError(
-            f"{directory} holds results produced with n_probes={recorded.get('n_probes')}, not "
-            f"{n_probes}; move or delete them before running with another number of probes")
+    for key, value in expected.items():
+        if value is None or (key in _RESUME_KEYS and key not in recorded):
+            continue
+        if recorded.get(key) != value:
+            raise ValueError(
+                f"{directory} holds results produced with {key}={recorded.get(key)}, not "
+                f"{value}; move or delete them before running with another {key}")
+
+
+def check_mask_ratio(directory: Any, mask_ratio: float, n_probes: Optional[int] = None,
+                     top_logprobs: Optional[int] = None, vocab_size: Optional[int] = None) -> None:
+    """Refuse to resume into results written with another ``mask_ratio`` (or, when given,
+    another ``n_probes``, ``top_logprobs`` or ``vocab_size``).
+
+    Call before ``write_run_config``, which applies the same check to every phase.
+    """
+    check_resume_config(directory, mask_ratio=mask_ratio, n_probes=n_probes,
+                        top_logprobs=top_logprobs, vocab_size=vocab_size)
 
 
 def probe_keys(name: str, n_probes: int) -> list[str]:
@@ -517,15 +618,104 @@ def make_judge(client: Any, model: str = DEFAULT_JUDGE_MODEL) -> Callable[[str, 
 
 
 def openai_judge(model: str = DEFAULT_JUDGE_MODEL) -> Optional[Callable[[str, str], bool]]:
-    """Judge on an OpenAI client created at call time; None when ``model`` is "none"."""
+    """Judge on an OpenAI client created at first use and reused; None when ``model`` is "none"."""
     if model.lower() == "none":
         return None
 
-    def judge(gold: str, pred: str) -> bool:
-        from openai import OpenAI
-        return judge_equivalent(OpenAI(), model, gold, pred)
+    lock = threading.Lock()
+    holder: list = []
 
-    return judge
+    def client() -> Any:
+        with lock:
+            if not holder:
+                from openai import OpenAI
+                holder.append(OpenAI())
+            return holder[0]
+
+    return lambda gold, pred: judge_equivalent(client(), model, gold, pred)
+
+
+def drain_futures(futures: Mapping[Future, str], desc: str,
+                  on_error: Optional[Callable[[str, BaseException], Any]] = None) -> list[tuple[str, str]]:
+    """Wait for ``futures`` (future -> item id); surface worker exceptions instead of losing them.
+
+    Each exception is logged with its item id and ``repr``, passed to ``on_error`` (e.g.
+    to write an error record) and returned as ``(item_id, description)``.
+    """
+    from tqdm import tqdm
+    failures = []
+    for future in tqdm(as_completed(futures), total=len(futures), desc=desc):
+        item_id = futures[future]
+        try:
+            future.result()
+        except Exception as exc:
+            print(f"[ERROR] {item_id}: worker raised {exc!r}", file=sys.stderr)
+            failures.append((item_id, describe_exception(exc)))
+            if on_error is not None:
+                on_error(item_id, exc)
+    return failures
+
+
+# Output files of this run -> byte offset at the time the run started writing to them.
+_TRACKED_OUTPUTS: dict[Path, int] = {}
+
+
+def track_output(path: Any) -> None:
+    """Remember where ``path`` (a jsonl file, or a directory of them) ends now.
+
+    Called by ``write_run_config``; only records appended afterwards count as written in this run.
+    The first call per file wins.
+    """
+    p = Path(path)
+    files = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
+    for f in files:
+        _TRACKED_OUTPUTS.setdefault(f, f.stat().st_size if f.exists() else 0)
+
+
+def count_retryable_errors(path: Any, offset: int = 0) -> int:
+    """Error records in the jsonl file ``path`` from byte ``offset`` that are not final rejections.
+
+    These records are re-attempted by a resumed run, so the run is not complete while any exist.
+    """
+    p = Path(path)
+    if not p.exists():
+        return 0
+    with open(p, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    count = 0
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and record.get("error") is not None and not is_final_error(record):
+            count += 1
+    return count
+
+
+def count_run_retryable_errors() -> int:
+    """Retryable error records written to the tracked outputs since the run started."""
+    return sum(count_retryable_errors(f, offset) for f, offset in _TRACKED_OUTPUTS.items())
+
+
+def exit_on_failures(failures: Sequence[tuple[str, str]]) -> None:
+    """Exit with status 1 after listing the failed items; do nothing when there are none.
+
+    Failures are uncaught worker exceptions plus retryable error records (any error that is not a
+    deterministic rejection) written to the tracked outputs during this run. Tracking is reset.
+    """
+    retryable = count_run_retryable_errors()
+    _TRACKED_OUTPUTS.clear()
+    if retryable:
+        print(f"{retryable} retryable error record(s) written in this run; "
+              "rerun to retry them", file=sys.stderr)
+    if failures:
+        print(f"{len(failures)} item(s) failed with an uncaught worker exception:", file=sys.stderr)
+        for item_id, description in failures[:20]:
+            print(f"  {item_id}: {description}", file=sys.stderr)
+    if failures or retryable:
+        raise SystemExit(1)
 
 
 def add_judge_argument(parser: Any) -> None:

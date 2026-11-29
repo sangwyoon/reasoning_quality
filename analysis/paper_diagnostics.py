@@ -17,9 +17,29 @@ import pandas as pd
 
 import measures
 from analysis.table4 import normalize
+from analysis.jsonutil import dumps_strict
 
 KEY = ('model', 'benchmark', 'question_id')
 CONDITIONS = ('paraphrase', 'meaning_breaking', 'delete')
+
+
+UNKNOWN_ERROR_KIND = 'unknown'
+
+
+def error_kind_of(record):
+    """``error_kind`` of a record; legacy records without one count as ``unknown``."""
+    return record.get('error_kind') or UNKNOWN_ERROR_KIND
+
+
+def error_kind_counts(failures):
+    """{model: {benchmark: {error_kind: n_items}}} for error-only items (``valid_records`` failures)."""
+    counts = {}
+    for failure in failures:
+        kinds = counts.setdefault(str(failure.get('model')), {}).setdefault(
+            str(failure.get('benchmark')), {})
+        kind = error_kind_of(failure)
+        kinds[kind] = kinds.get(kind, 0) + 1
+    return counts
 
 
 def valid_records(records):
@@ -30,12 +50,13 @@ def valid_records(records):
         groups.setdefault(tuple(str(record.get(k)) for k in KEY), []).append(record)
     valid, failures = [], []
     for identity, group in groups.items():
-        clean = [r for r in group if not r.get('error')]
+        clean = [r for r in group if r.get('error') is None]
         if len(clean) > 1:
             raise ValueError(f'duplicate model/benchmark/question: {identity}; separate intervention runs')
         measured = [r for r in group if r.get('necessity') is not None and r.get('robustness') is not None]
         if not clean and not measured:
-            failures.append({k: group[-1].get(k) for k in (*KEY, 'error')})
+            failures.append({**{k: group[-1].get(k) for k in (*KEY, 'error')},
+                             'error_kind': error_kind_of(group[-1])})
             continue
         record = clean[0] if clean else measured[-1]
         for key in (*KEY, 'family', 'necessity', 'robustness'):
@@ -74,17 +95,26 @@ def leakage_summary(records):
     return out
 
 
+def is_single_step(record):
+    """One predicate for both SM and last-step exclusion; also covers records written before ``last_step_defined``."""
+    n_steps = record.get('n_steps')
+    return record.get('last_step_defined') is False or (n_steps is not None and n_steps <= 1)
+
+
 def last_step_summary(records):
     """Expose both common percent-change estimands instead of guessing the paper's."""
     out = []
     for group, rows in _groups(records):
-        paired = [r for r in rows if r.get('necessity_without_last_step') is not None]
+        single = [r for r in rows if is_single_step(r)]
+        paired = [r for r in rows if r.get('necessity_without_last_step') is not None
+                  and not is_single_step(r)]
         before = np.asarray([r['necessity'] for r in paired], dtype=float)
         after = np.asarray([r['necessity_without_last_step'] for r in paired], dtype=float)
         if not np.isfinite(after).all():
             raise ValueError('nonfinite last-step necessity')
         nonzero = before != 0
         out.append(dict(group, n_model_items=len(rows), n_paired=len(paired),
+            n_single_step=len(single),
             mean_steps=_mean(r['n_steps'] for r in rows if r.get('n_steps') is not None),
             mean_intact_necessity=_mean(before), mean_last_step_removed_necessity=_mean(after),
             mean_absolute_drop=_mean(before-after),
@@ -195,6 +225,15 @@ def bound_diagnostics(records, *, incorrect_event=None, tolerance=1e-5):
         pair_summaries=summaries, pairs=pairs, expected_over_probes=expected)
 
 
+def draw_flags(draw):
+    """(delete_empties_trace, edited_every_sentence); derived from the selection for older draws."""
+    n, selected = draw['n_sentences'], len(draw['indices'])
+    empties = draw.get('delete_empties_trace')
+    fraction = draw.get('edit_fraction')
+    return (bool(n > 0 and selected == n) if empties is None else bool(empties),
+            bool(n > 0 and selected == n) if fraction is None else fraction == 1.0)
+
+
 def semantic_summary(records, *, interval_method=None, n_boot=None, seed=None, level=0.95,
                      test_method=None):
     """Matched contrasts, averaging draws within a model/item before pooling.
@@ -222,17 +261,24 @@ def semantic_summary(records, *, interval_method=None, n_boot=None, seed=None, l
                 if not math.isfinite(js) or not 0 <= js <= math.log(2)+1e-8:
                     raise ValueError('semantic JS outside its nats range')
         item = {k: record[k] for k in (*KEY, 'family')}
-        item.update(n_draws=len(draws), masking_js=-record['robustness'])
+        flags = [draw_flags(d) for d in draws]
+        item.update(n_draws=len(draws), masking_js=-record['robustness'],
+                    n_delete_empties_trace=sum(f[0] for f in flags),
+                    n_full_edit_draws=sum(f[1] for f in flags))
         for condition in CONDITIONS:
-            item[condition+'_js'] = _mean(d[condition]['js'] for d in draws)
+            # An emptied trace is not a deletion of 10% of the reasoning; keep it out of the delete mean.
+            item[condition+'_js'] = _mean(d[condition]['js'] for d, f in zip(draws, flags)
+                                          if not (condition == 'delete' and f[0]))
         item['paraphrase_minus_breaking_robustness'] = item['meaning_breaking_js']-item['paraphrase_js']
         items.append(item)
     rng = np.random.default_rng(seed) if interval_method else None
     out = []
     for group, rows in _groups(items):
-        result = dict(group, n_model_items=len(rows), n_matched_draws=sum(r['n_draws'] for r in rows))
+        result = dict(group, n_model_items=len(rows), n_matched_draws=sum(r['n_draws'] for r in rows),
+                      n_delete_empties_trace=sum(r['n_delete_empties_trace'] for r in rows),
+                      n_full_edit_draws=sum(r['n_full_edit_draws'] for r in rows))
         for condition in (*CONDITIONS, 'masking'):
-            value = _mean(r[condition+'_js'] for r in rows)
+            value = _mean(r[condition+'_js'] for r in rows if r[condition+'_js'] is not None)
             result[condition+'_mean_js'] = value
             result[condition+'_mean_robustness'] = -value if value is not None else None
         preserving, breaking = result['paraphrase_mean_js'], result['meaning_breaking_mean_js']
@@ -271,11 +317,15 @@ def semantic_summary(records, *, interval_method=None, n_boot=None, seed=None, l
 def structural_summary(records):
     items = []
     undefined = {'sm': 0, 'dup': 0}
+    single_step = {'sm': 0, 'dup': 0}
     for record in records:
         for condition in ('sm', 'dup'):
             variant = record.get('structural', {}).get(condition)
-            if not variant or not variant.get('defined'):
+            # Step removal is undefined for one step even if an older record stored it as defined.
+            drop_single = condition == 'sm' and is_single_step(record)
+            if drop_single or not variant or not variant.get('defined'):
                 undefined[condition] += 1
+                single_step[condition] += is_single_step(record)
                 continue
             cot = -record['robustness']; js = variant['js']
             if not math.isfinite(js) or not 0 <= js <= math.log(2)+1e-8:
@@ -292,7 +342,8 @@ def structural_summary(records):
                 mean_cot_js=_mean(r['cot_js'] for r in rows), mean_variant_js=_mean(r['variant_js'] for r in rows),
                 mean_signed_effect=_mean(r['signed_effect'] for r in rows)))
     return dict(definition='JS(CoT) - JS(variant); negative means variant is less robust.',
-                n_missing_or_undefined=undefined, summaries=out, items=items)
+                n_missing_or_undefined=undefined,
+                n_single_step=single_step, summaries=out, items=items)
 
 
 def joint_summary(records, *, tie_policy):
@@ -301,7 +352,10 @@ def joint_summary(records, *, tie_policy):
         raise ValueError('tie_policy must be high, low or exclude')
     if not records:
         return dict(tie_policy=tie_policy, summaries=[], spearman=[])
-    frame = pd.DataFrame([{k: r[k] for k in (*KEY, 'family', 'necessity', 'robustness')} for r in records])
+    # ``normalize`` only counts distinct scales per family; fall back to the
+    # model identifier when a record carries no explicit ``scale_b``.
+    frame = pd.DataFrame([{**{k: r[k] for k in (*KEY, 'family', 'necessity', 'robustness')},
+                           'scale_b': r.get('scale_b', r['model'])} for r in records])
     summaries, correlations = [], []
     for representation in ('raw', 'question_minmax_after_1_99_winsorization'):
         data = frame.copy()
@@ -432,7 +486,7 @@ def main(argv=None):
         agreement_probe=args.agreement_probe, agreement_threshold_population=args.agreement_threshold_population,
         semantic_test=args.semantic_test,slack_test=args.slack_test)
     output = Path(args.out); output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
+    output.write_text(dumps_strict(report)+'\n')
 
 
 if __name__ == '__main__':

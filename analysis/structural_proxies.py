@@ -20,6 +20,7 @@ from pathlib import Path
 
 import measures
 from analysis.paper_diagnostics import event_pair, valid_records
+from analysis.jsonutil import dumps_strict
 
 PROXIES = ('ell_KL', 'sigma_prob', 'r_acc', 'u_JS')
 
@@ -201,7 +202,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     report = build_report(load_records(args.input))
     target = Path(args.out); target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
+    target.write_text(dumps_strict(report)+'\n')
     return 0
 
 

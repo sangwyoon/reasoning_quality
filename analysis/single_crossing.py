@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from analysis.jsonutil import dumps_strict
 
 
 def crossings(x, values):
@@ -89,7 +90,7 @@ def main(argv=None):
         raise ValueError('no supplied structural curves')
     out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
     pd.concat(frames,ignore_index=True).to_csv(out/'conditions.csv',index=False)
-    (out/'crossings.json').write_text(json.dumps(reports,indent=2,allow_nan=False)+'\n')
+    (out/'crossings.json').write_text(dumps_strict(reports)+'\n')
     return 0
 
 

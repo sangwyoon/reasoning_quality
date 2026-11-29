@@ -17,6 +17,25 @@ from llm_client import create_client, check_reasoning_support, reasoning_protoco
 from paper_protocol import Evaluator, run_item
 
 
+MULTIPLE_CHOICE_BENCHMARKS = ('gpqa', 'mmlu', 'agie', 'mmlupro')
+
+
+def _validate_labels(item):
+    """Multiple-choice items need distinct labels containing the gold answer; open-ended none."""
+    benchmark = str(item['benchmark'])
+    labels = item.get('labels')
+    if benchmark not in MULTIPLE_CHOICE_BENCHMARKS:
+        if 'labels' in item:
+            raise ValueError(f'open-ended benchmark {benchmark!r} must not carry labels')
+        return
+    if (not isinstance(labels, list) or not labels
+            or any(not isinstance(label, str) or not label.strip() for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise ValueError('multiple-choice item needs a nonempty list of distinct labels')
+    if item['ground_truth'] not in labels:
+        raise ValueError('ground_truth must be one of the labels')
+
+
 def validate_item(item, model):
     required = ('question_id', 'benchmark', 'family', 'model', 'scale_b', 'subtask',
                 'prompt', 'direct_prompt', 'followup', 'reasoning', 'ground_truth')
@@ -29,6 +48,7 @@ def validate_item(item, model):
         raise ValueError('scale_b must be positive and finite')
     if any(not str(item[key]).strip() for key in required if key != 'scale_b'):
         raise ValueError('item metadata, prompts, trace and gold answer must be nonempty')
+    _validate_labels(item)
 
 
 def main(argv=None):
@@ -74,7 +94,7 @@ def main(argv=None):
             p.error(f'resuming with settings that differ from the stored run: {changed}')
         completed = {(str(r['benchmark']), str(r['question_id']))
                      for r in map(json.loads, filter(str.strip, out.read_text().splitlines()))
-                     if not r.get('error')}
+                     if measures.is_completed_record(r)}
     check_reasoning_support(a.model, 'vllm', generates_trace=False)
     editor = audit = None
     if a.n_validation_edits or a.audit_leakage:
@@ -103,11 +123,17 @@ def main(argv=None):
                 if steps:
                     failed += 1
                 error = '; '.join(f'{k}: {v}' for k, v in steps.items()) or None
-                result.update(model=a.model, error=error, run_config=str(config_path))
+                kinds = [result.get('step_error_kinds', {}).get(step) for step in steps]
+                # Final only if every step error is final; one retryable error keeps the record retryable.
+                error_kind = next((k for k in kinds if k not in measures.FINAL_ERROR_KINDS),
+                                  kinds[0] if kinds else None)
+                result.update(model=a.model, error=error, error_kind=error_kind,
+                              run_config=str(config_path))
             except Exception as exc:
                 failed += 1
                 result = {key: item[key] for key in ('question_id', 'model', 'family', 'benchmark', 'scale_b')}
-                result.update(error=str(exc), run_config=str(config_path))
+                result.update(error=measures.describe_exception(exc),
+                              error_kind=measures.error_kind(exc), run_config=str(config_path))
             sink.write(json.dumps(result, ensure_ascii=False) + '\n'); sink.flush()
     return 1 if failed else 0
 

@@ -2,7 +2,8 @@
 
 Writes ``<out>/{predictive_value,flagging,retained_mass,table4,scale_fits}.csv``,
 one row per (model, benchmark, question) except ``retained_mass`` (one row per
-item and condition). Records with an ``error`` are not used; for a question
+item and condition). Records with an ``error`` are not used (``assembly.json`` counts the error-only items per
+(model, benchmark) and ``error_kind``); for a question
 stored more than once the last error-free record counts.
 
 ``table4`` and ``scale_fits`` (``tag`` = model name as used in the output
@@ -47,6 +48,7 @@ import argparse
 import json
 import math
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -54,6 +56,7 @@ import pandas as pd
 import measures
 from analysis import predictive_value as pv
 from analysis import table4
+from analysis.jsonutil import dumps_strict
 from llm_client import make_model_tag
 
 MC_BENCHMARKS = ("gpqa", "mmlu", "agie", "mmlupro")
@@ -70,21 +73,35 @@ VARIANTS = ("para", "neg", "del", "mask")
 ROBUSTNESS = ("mask10",) + VARIANTS
 
 
-def read_records(directory: Path) -> tuple[dict, set]:
-    """(question_id -> last error-free record, ids that only have error records)."""
+UNKNOWN_ERROR_KIND = "unknown"
+
+
+def read_records(directory: Path) -> tuple[dict, dict]:
+    """(question_id -> last error-free record, {id: error_kind} of ids that only have
+    error records; the kind is that of the last error record, ``unknown`` for legacy
+    records without ``error_kind``).
+
+    Several error-free records of one item (reruns) must agree on ground_truth and
+    prompt_sha256 when both carry them; a conflict raises instead of picking one."""
     files = sorted(directory.glob("*.jsonl"))
     if not files:
         raise SystemExit(f"no runner output in {directory}")
-    good, failed = {}, set()
+    good, failed = {}, {}
     for path in files:
         with open(path) as f:
             for line in f:
                 record = json.loads(line)
                 if record.get("error") is None:
+                    previous = good.get(record["question_id"])
+                    if previous is not None:
+                        for key in ("ground_truth", "prompt_sha256"):
+                            if key in previous and key in record and previous[key] != record[key]:
+                                raise SystemExit(f"{path}: {record['question_id']} has error-free "
+                                                 f"records that disagree on {key}")
                     good[record["question_id"]] = record
                 else:
-                    failed.add(record["question_id"])
-    return good, failed - set(good)
+                    failed[record["question_id"]] = record.get("error_kind") or UNKNOWN_ERROR_KIND
+    return good, {q: kind for q, kind in failed.items() if q not in good}
 
 
 def ablation_dir(results: Path, benchmark: str, tag: str, draw: int) -> Path:
@@ -145,17 +162,33 @@ def intact_columns(record: dict, benchmark: str) -> dict:
     return columns
 
 
-def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> list:
+def note_failures(failures, source: str, model: str, benchmark: str, failed: dict) -> None:
+    """Add the ``error_kind`` of error-only items to ``failures[(source, model, benchmark)]``.
+
+    Items permanently excluded by a deterministic rejection (zero_tail_mass,
+    duplicate_token_text) and transient failures stay distinguishable."""
+    if failures is not None:
+        failures.setdefault((source, model, benchmark), Counter()).update(failed.values())
+
+
+def failure_report(failures: dict) -> list:
+    return [dict(source=source, model=model, benchmark=benchmark, error_kinds=dict(sorted(c.items())),
+                 n_items=sum(c.values()))
+            for (source, model, benchmark), c in sorted(failures.items())]
+
+
+def item_rows(results: Path, model: str, meta: dict, benchmark: str, args, failures=None) -> list:
     """One row per question with an error-free validation-draw record."""
     tag = make_model_tag(model)
     validation, failed = read_records(
         ablation_dir(results, benchmark, tag, args.validation_draw))
+    note_failures(failures, "predictive", model, benchmark, failed)
     direct = question_only(results, benchmark, tag)
     robust = robustness_values(results, benchmark, tag, args)
     probes = {}
     if not args.agree_rate:
         probes, _ = read_records(results / f"kl_mask10_{benchmark}_{tag}")
-    rows, same_indices = [], 0
+    rows, overlapping = [], 0
     for qid, record in validation.items():
         q = dict(direct.get(qid, {}))
         gold = q.pop("ground_truth", record["ground_truth"])
@@ -163,12 +196,13 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> li
             raise SystemExit(f"{model} {benchmark} {qid}: direct and ablation runs "
                              "have different ground truth")
         r_value, indices = robust.get(qid, (None, None))
-        same = indices == record["sel_indices"]
-        same_indices += same
+        # R is blanked when the two draws edited any common sentence, not only all of them.
+        same = indices is not None and bool(set(indices) & set(record["sel_indices"]))
+        overlapping += same
         row = {"question_id": qid, "model": model, "family": meta["family"],
                "benchmark": benchmark, "scale_b": float(meta["size_b"]),
                "log_size": math.log(float(meta["size_b"])), "R": r_value,
-               "same_selection": same,
+               "overlapping_selection": same,
                **intact_columns(record, benchmark), **q}
         if not args.agree_rate:
             probe_record = probes.get(qid, {})
@@ -179,17 +213,18 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args) -> li
         row["N"] = (row["logp_gold_intact"] - row["logp_gold_q"]
                     if "logp_gold_q" in row else None)
         rows.append(row)
-    print(f"{model} {benchmark}: {len(rows)} items; {len(failed)} with only error records; "
+    print(f"{model} {benchmark}: {len(rows)} items; {len(failed)} with only error records {dict(Counter(failed.values()))}; "
           f"{sum(q not in direct for q in validation)} without direct run; "
           f"{sum(q not in robust for q in validation)} without R; "
-          f"{same_indices} where both draws selected the same sentences (R left empty in predictive tables)", file=sys.stderr)
+          f"{overlapping} where the two draws share a selected sentence (R left empty in predictive tables)", file=sys.stderr)
     return rows
 
 
-def scale_rows(results: Path, model: str, meta: dict, benchmark: str) -> list:
+def scale_rows(results: Path, model: str, meta: dict, benchmark: str, failures=None) -> list:
     """One row per question with an error-free mask-10% record."""
     tag = make_model_tag(model)
     masked, failed = read_records(results / f"kl_mask10_{benchmark}_{tag}")
+    note_failures(failures, "scale", model, benchmark, failed)
     direct = question_only(results, benchmark, tag)
     rows = []
     for qid, record in masked.items():
@@ -204,7 +239,7 @@ def scale_rows(results: Path, model: str, meta: dict, benchmark: str) -> list:
             "robustness": negate(record["js_cot_cotm"]),
         })
     print(f"{model} {benchmark} (scale): {len(rows)} items; {len(failed)} with only error "
-          f"records; {sum(q not in direct for q in masked)} without direct run",
+          f"records {dict(Counter(failed.values()))}; {sum(q not in direct for q in masked)} without direct run",
           file=sys.stderr)
     return rows
 
@@ -321,7 +356,7 @@ def check_arguments(args) -> dict:
     return fields
 
 
-def build_tables(args) -> dict:
+def build_tables(args, failures=None) -> dict:
     fields = check_arguments(args)
     results, models = Path(args.results), load_models(args.models)
     tables = {}
@@ -331,9 +366,9 @@ def build_tables(args) -> dict:
              for benchmark in args.benchmarks]
     confidence = [t for t in args.tables if t in CONFIDENCE_TABLES]
     if confidence:
-        frame = pd.DataFrame([row for cell in cells for row in item_rows(results, *cell, args)])
+        frame = pd.DataFrame([row for cell in cells for row in item_rows(results, *cell, args, failures)])
         records = add_agree_rate(frame, args.agree_rate) if args.agree_rate else frame
-        records.loc[records["same_selection"], "R"] = float("nan")
+        records.loc[records["overlapping_selection"], "R"] = float("nan")
         records = records.reindex(columns=list(pv.REQUIRED_COLUMNS))
         tables.update({t: records for t in confidence})
     scale = [t for t in args.tables if t in SCALE_TABLES]
@@ -341,7 +376,7 @@ def build_tables(args) -> dict:
         if args.robustness not in (None, "mask10"):
             print(f"{scale}: robustness is from the mask-10% run; --robustness "
                   f"{args.robustness} does not apply", file=sys.stderr)
-        frame = pd.DataFrame([row for cell in cells for row in scale_rows(results, *cell)])
+        frame = pd.DataFrame([row for cell in cells for row in scale_rows(results, *cell, failures)])
         long = add_subtasks(frame, results, fields).reindex(columns=list(table4.REQUIRED))
         tables.update({t: long for t in scale})
     return tables
@@ -370,9 +405,15 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    tables = build_tables(args)
+    failures = {}
+    tables = build_tables(args, failures)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    (out / "assembly.json").write_text(dumps_strict(
+        {"error_only_items_by_error_kind": failure_report(failures),
+         "note": "items with only error records, by the error_kind of their last error record "
+                 "(zero_tail_mass / duplicate_token_text are permanent rejections; other kinds are "
+                 "transient failures; records without error_kind count as unknown)"}))
     for name, frame in tables.items():
         frame.to_csv(out / f"{name}.csv", index=False)
         print(f"{out / (name + '.csv')}: {len(frame)} rows", file=sys.stderr)

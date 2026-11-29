@@ -322,3 +322,209 @@ def test_converter_without_validation_draw_writes_no_prediction_table(tmp_path):
     out = tmp_path/'out'
     assert evaluation_records.main(['--input', str(source), '--out', str(out)]) == 0
     assert (out/'items.csv').exists() and not (out/'predictive_value.csv').exists()
+
+
+def test_single_step_trace_marks_last_step_and_sm_undefined():
+    result = pp.run_item(item(reasoning='only one step here'), mc_evaluator(), seed=1, n_probes=1)
+    assert result['n_steps'] == 1 and result['last_step_defined'] is False
+    assert result['necessity_without_last_step'] is None and result['last_step_measurement'] is None
+    assert result['structural']['sm'] == {'defined': False}
+    assert result['structural']['dup']['defined'] is True
+    multi = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1)
+    assert multi['last_step_defined'] is True and multi['structural']['sm']['defined'] is True
+
+
+def test_diagnostics_report_single_step_items_separately():
+    from analysis.paper_diagnostics import last_step_summary, structural_summary
+    single = stored(pp.run_item(item(reasoning='only one step here'), mc_evaluator(), seed=1, n_probes=1))
+    multi = stored(pp.run_item(item(question_id='002'), mc_evaluator(), seed=1, n_probes=1))
+    last = last_step_summary([single, multi])
+    pooled = next(r for r in last if r['scope'] == 'pooled_model_items')
+    assert pooled['n_single_step'] == 1 and pooled['n_paired'] == 1 and pooled['n_model_items'] == 2
+    structural = structural_summary([single, multi])
+    assert structural['n_single_step'] == {'sm': 1, 'dup': 0}
+    pooled = {r['condition']: r['n_paired'] for r in structural['summaries']
+              if r['scope'] == 'pooled_model_items'}
+    assert pooled == {'sm': 1, 'dup': 2}
+
+
+def test_empty_message_exception_is_still_an_error():
+    def silent_editor(prompt):
+        raise RuntimeError()
+    result = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=silent_editor,
+                         n_validation_edits=1)
+    assert result['step_errors']['validation_edits'].startswith('EditError: ')
+    assert result['step_errors']['validation_edits'] is not None
+
+
+def test_leakage_audit_accepts_one_json_fence():
+    good = dict(leakage=False, category='none', evidence=[], explanation='nothing disclosed')
+    for reply in (json.dumps(good), '```json\n' + json.dumps(good) + '\n```',
+                  '```\n' + json.dumps(good) + '\n```'):
+        result = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, audit=lambda _, r=reply: r)
+        assert result['leakage'] is False and not result['step_errors']
+
+
+def test_labels_are_validated_by_benchmark_kind():
+    validate_item(item(), 'toy-1b')
+    for bad in (None, [], ['A', 'A'], ['B', 'C'], ['A', '']):
+        with pytest.raises(ValueError, match='labels|ground_truth'):
+            validate_item(item(labels=bad), 'toy-1b')
+    open_item = item(benchmark='gsm8k', labels=None)
+    del open_item['labels']
+    validate_item(open_item, 'toy-1b')
+    with pytest.raises(ValueError, match='must not carry labels'):
+        validate_item(dict(open_item, labels=['A']), 'toy-1b')
+
+
+def test_failed_validation_edit_is_listed_and_exit_is_nonzero(tmp_path):
+    def failing_editor(prompt):
+        raise RuntimeError('editor unavailable')
+    partial = stored(pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=failing_editor,
+                                 n_validation_edits=1))
+    _, predictions, report = evaluation_records.convert([partial], validation_draw=0)
+    assert predictions.empty
+    assert [f['key'] for f in report['validation_edit_failures']] == [('toy-1b', 'mmlu', '001')]
+    source = tmp_path/'records.jsonl'; source.write_text(json.dumps(partial)+'\n')
+    out = tmp_path/'out'
+    assert evaluation_records.main(['--input', str(source), '--out', str(out),
+                                    '--validation-draw', '0']) == 2
+    assert json.loads((out/'assembly.json').read_text())['validation_edit_failures']
+    assert not (out/'predictive_value.csv').exists()
+
+
+def test_open_ended_generation_failure_in_meaning_breaking_edit_is_not_silent_no_failure():
+    record = stored(pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor,
+                                n_validation_edits=1))
+    edit = record['validation_edits'][0]
+    edit['meaning_breaking']['measurement'].update(correct=None, generation_error='RuntimeError: ')
+    edit['failure'] = None
+    record['step_errors'] = {'validation_edits': 'RuntimeError: '}
+    record['error'] = 'validation_edits: RuntimeError: '
+    _, predictions, report = evaluation_records.convert([record], validation_draw=0)
+    assert predictions.empty and len(report['validation_edit_failures']) == 1
+
+
+def test_intervention_delete_flags_emptied_traces_and_excludes_them():
+    record = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor, n_validation_edits=2)
+    record['validation_edits'][0]['delete_empties_trace'] = True
+    record['validation_edits'][0]['edit_fraction'] = 1.0
+    record['validation_edits'][1]['delete_empties_trace'] = False
+    record['validation_edits'][1]['edit_fraction'] = .5
+    tables = evaluation_records.intervention_tables([record])
+    row = tables['delete'].iloc[0]
+    assert row['delete_empties_trace'] and row['n_delete_empties_trace'] == 1
+    assert row['robustness'] == pytest.approx(-record['validation_edits'][1]['delete']['js'])
+    assert tables['paraphrase'].iloc[0]['n_full_edit_draws'] == 1
+    assert 'delete_empties_trace' not in tables['paraphrase'].columns
+
+
+def test_validation_edit_failure_exit_code_depends_on_validation_draw(tmp_path):
+    record = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor, n_validation_edits=1)
+    record['step_errors'] = {'validation_edits': 'editor unavailable'}
+    source = tmp_path/'records.jsonl'; source.write_text(json.dumps(record)+'\n')
+    assert evaluation_records.main(['--input', str(source), '--out', str(tmp_path/'a')]) == 0
+    report = json.loads((tmp_path/'a/assembly.json').read_text())
+    assert len(report['validation_edit_failures']) == 1
+    assert evaluation_records.main(['--input', str(source), '--out', str(tmp_path/'b'),
+                                    '--validation-draw', '0']) == 2
+
+
+def test_measure_error_kind_is_carried_into_step_error_kinds():
+    import measures
+    evaluator = mc_evaluator()
+    real = evaluator.measure
+
+    def measure(item_, trace=None, *a, **k):
+        if trace is not None and trace.startswith('NEG '):
+            raise measures.MeasureError('tail mass is zero', kind='zero_tail_mass')
+        return real(item_, trace, *a, **k)
+
+    evaluator.measure = measure
+    result = pp.run_item(item(), evaluator, seed=1, n_probes=1, editor=editor, n_validation_edits=1,
+                         audit=lambda _: '{}')
+    assert result['step_error_kinds']['validation_edits'] == 'zero_tail_mass'
+    assert result['step_errors']['validation_edits'].startswith('MeasureError: ')
+    assert result['step_error_kinds']['leakage_audit'] is None
+    assert set(result['step_error_kinds']) == set(result['step_errors'])
+
+
+def test_cli_error_record_carries_error_kind(tmp_path, monkeypatch):
+    import measures
+    import run_paper_evaluation as runner
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, 'create_client', lambda *a: mc_evaluator().client)
+    monkeypatch.setattr(runner.measures, 'openai_judge', lambda *a: None)
+    source = tmp_path/'items.jsonl'
+    source.write_text(json.dumps(item())+'\n')
+
+    def rejecting(*a, **k):
+        raise measures.MeasureError('tail mass is zero', kind='zero_tail_mass')
+
+    monkeypatch.setattr(runner, 'run_item', rejecting)
+    assert runner.main(['--items', str(source), '--model', 'toy-1b', '--vocab-size', '1000',
+                        '--seed', '7', '--n-probes', '1', '--n-validation-edits', '0',
+                        '--out', 'run/a.jsonl']) == 1
+    record = json.loads((tmp_path/'run/a.jsonl').read_text().splitlines()[0])
+    assert record['error_kind'] == 'zero_tail_mass' and record['error'].startswith('MeasureError: ')
+
+
+def test_predictive_rows_carry_edit_fraction_and_full_edit_flag(tmp_path):
+    record = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor, n_validation_edits=1)
+    draw = record['validation_edits'][0]
+    _, predictions, _ = evaluation_records.convert([record], validation_draw=0)
+    row = predictions.iloc[0]
+    assert row['edit_fraction'] == draw['edit_fraction'] and row['n_sentences'] == draw['n_sentences']
+    assert row['full_edit'] == (draw['edit_fraction'] == 1.0)
+    full = json.loads(json.dumps(record))
+    full['validation_edits'][0]['edit_fraction'] = 1.0
+    assert bool(evaluation_records.convert([full], validation_draw=0)[1].iloc[0]['full_edit'])
+    # The extra columns must not disturb the predictive-value preparation.
+    data, info = predictive_value.prepare(predictions.assign(
+        question_id=predictions['question_id'].astype(str)))
+    assert {'edit_fraction', 'n_sentences', 'full_edit'} <= set(data.columns)
+    assert info['rows_used'] == 1
+
+
+def test_error_only_items_are_counted_per_error_kind(tmp_path, capsys):
+    good = pp.run_item(item(), mc_evaluator(), seed=1, n_probes=1, editor=editor, n_validation_edits=1)
+    base = dict(model='toy-1b', benchmark='mmlu', family='toy')
+    errors = [dict(base, question_id='e1', error='zero tail mass', error_kind='zero_tail_mass'),
+              dict(base, question_id='e2', error='timeout', error_kind='api_error'),
+              dict(base, question_id='e3', error='legacy failure')]  # no error_kind: legacy record
+    _, _, report = evaluation_records.convert([good, *errors], validation_draw=0)
+    assert report['error_kind_counts'] == {
+        'toy-1b': {'mmlu': {'zero_tail_mass': 1, 'api_error': 1, 'unknown': 1}}}
+    assert {f['error_kind'] for f in report['failed_items']} == {'zero_tail_mass', 'api_error', 'unknown'}
+    source = tmp_path/'records.jsonl'
+    source.write_text(''.join(json.dumps(r)+'\n' for r in [good, *errors]))
+    out = tmp_path/'out'
+    evaluation_records.main(['--input', str(source), '--out', str(out), '--validation-draw', '0'])
+    saved = json.loads((out/'assembly.json').read_text(), parse_constant=_reject_constant)
+    assert saved['error_kind_counts'] == report['error_kind_counts']
+    assert 'zero_tail_mass' in capsys.readouterr().err
+
+
+def _reject_constant(name):
+    raise AssertionError(f'non-strict JSON constant {name}')
+
+
+def _stored_error_kind(monkeypatch, tmp_path, kinds):
+    import run_paper_evaluation as runner
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, 'create_client', lambda *a: mc_evaluator().client)
+    monkeypatch.setattr(runner.measures, 'openai_judge', lambda *a: None)
+    source = tmp_path/'items.jsonl'
+    source.write_text(json.dumps(item())+'\n')
+    stub = lambda *a, **k: {'question_id': '001', 'step_errors': {s: 'x' for s in kinds},
+                            'step_error_kinds': kinds}
+    monkeypatch.setattr(runner, 'run_item', stub)
+    runner.main(['--items', str(source), '--model', 'toy-1b', '--vocab-size', '1000', '--seed', '7',
+                 '--n-probes', '1', '--n-validation-edits', '0', '--out', 'run/a.jsonl'])
+    return json.loads((tmp_path/'run/a.jsonl').read_text().splitlines()[0])['error_kind']
+
+
+def test_error_kind_is_final_only_if_every_step_error_is_final(monkeypatch, tmp_path):
+    assert _stored_error_kind(monkeypatch, tmp_path, {'a': None, 'b': 'zero_tail_mass'}) is None
+    (tmp_path/'x').mkdir()
+    assert _stored_error_kind(monkeypatch, tmp_path/'x', {'a': 'zero_tail_mass', 'b': 'duplicate_token_text'}) == 'zero_tail_mass'

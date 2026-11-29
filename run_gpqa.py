@@ -1,18 +1,16 @@
 """GPQA dataset experiment: CoT vs Direct."""
 
 import json
-import math
 import os
 import random
 import argparse
 import sys
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, check_reasoning_support
 
@@ -87,7 +85,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except json.JSONDecodeError:
                     continue
@@ -111,6 +109,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
     prompt = build_prompt(row, COT_TEMPLATE, choices)
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
         resp1 = client.chat.completions.create(
@@ -139,7 +138,8 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         reasoning = f"ERROR: {error}"
         probs = None
         predicted = None
@@ -161,6 +161,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
 
@@ -176,6 +177,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
     prompt = build_prompt(row, DIRECT_TEMPLATE, choices)
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
         resp = client.chat.completions.create(
@@ -192,7 +194,8 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         probs = None
         predicted = None
         correct_prob = None
@@ -212,6 +215,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -259,22 +263,16 @@ def run_experiment(exp_name):
 
     if not pending:
         print("All questions already processed.")
-        return
+        return []
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = []
-        for idx, row, choices, correct_label in pending:
-            if is_cot:
-                futures.append(executor.submit(
-                    process_cot, client, row, idx, output_path, choices, correct_label))
-            else:
-                futures.append(executor.submit(
-                    process_direct, client, row, idx, output_path, choices, correct_label))
-
-        for _ in tqdm(as_completed(futures), total=len(futures), desc=exp_name):
-            pass
+        worker = process_cot if is_cot else process_direct
+        futures = {executor.submit(worker, client, row, idx, output_path, choices, correct_label): f"gpqa_{idx}"
+                   for idx, row, choices, correct_label in pending}
+        failed = measures.drain_futures(futures, exp_name)
 
     print(f"Done! Processed: {len(pending)}")
+    return failed
 
 
 def main():
@@ -311,8 +309,10 @@ def main():
     if args.exp in ("direct", "both"):
         experiments.append("exp2_direct")
 
+    failed = []
     for exp_name in experiments:
-        run_experiment(exp_name)
+        failed += run_experiment(exp_name)
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

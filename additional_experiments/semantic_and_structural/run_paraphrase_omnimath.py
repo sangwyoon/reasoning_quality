@@ -124,7 +124,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except json.JSONDecodeError:
                     continue
@@ -388,6 +388,7 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
 
     print(f"\nDone! Processed: {len(pending)}")
     print(f"Results saved to: {output_path}")
+    measures.exit_on_failures([])
 
 
 def main():

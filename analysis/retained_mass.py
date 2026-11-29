@@ -1,11 +1,16 @@
 """Retained probability mass of the observed top-k outputs, per checkpoint.
 
 Input: one row per (item, condition) with columns ``model``, ``benchmark``,
-``condition`` and at least one of
+``condition`` and at least one of the required mass columns
 
-* ``choice_mass_observed``: for multiple-choice items, the probability mass
-  that falls on the valid choice labels among the observed top-k outputs;
-* ``tail_mass``: for open-ended items, the mass outside the observed top-k.
+* ``topk_mass``: the probability mass of the observed top-k outputs (retained
+  mass, used directly);
+* ``tail_mass``: the mass outside the observed top-k (retained mass is
+  ``1 - tail_mass``).
+
+Optional: ``choice_mass_observed`` (multiple choice), the mass that falls on
+the valid choice labels among the observed top-k outputs; it is reported
+separately and is never a substitute for either required column.
 
 ``n_choices_missing`` (multiple-choice only) is the number of valid choices
 that did not appear in the observed top-k.
@@ -35,6 +40,7 @@ from typing import Sequence
 
 import numpy as np
 import pandas as pd
+from analysis.jsonutil import dumps_strict
 
 GROUP_COLS = ["model", "benchmark", "condition"]
 PERCENTILES = (5, 10, 25, 50, 75, 90)
@@ -180,7 +186,7 @@ def render_markdown(report: dict) -> str:
 
 def write_outputs(report: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / "retained_mass.json").write_text(json.dumps(report, indent=2))
+    (out / "retained_mass.json").write_text(dumps_strict(report))
     (out / "retained_mass.md").write_text(render_markdown(report))
 
 

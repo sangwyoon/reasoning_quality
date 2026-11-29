@@ -1,18 +1,16 @@
 
 import json
-import math
 import random
 import argparse
 import sys
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
-from llm_client import create_client, make_model_tag, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support
+from llm_client import create_client, make_model_tag, thinking_trace, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support
 from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
 
 import measures
@@ -29,13 +27,24 @@ N_PROBES = 1
 THINKING_MODEL = False
 OUTDIR = "ablation_0524"
 
-ALL_LABELS = [chr(65 + i) for i in range(10)]  # A~J
+# A~J. Note: option "I" is also the English pronoun, so a first answer token "I"
+# can be a pronoun rather than the choice; measured probabilities for label "I"
+# may be inflated by that ambiguity (documented, behaviour unchanged).
+ALL_LABELS = [chr(65 + i) for i in range(10)]
 
 write_lock = threading.Lock()
 
 
 def get_labels(n_options):
     return ALL_LABELS[:n_options]
+
+
+def check_gold(row):
+    """ValueError unless the row's ground truth is one of its answer labels (no request is sent)."""
+    ground_truth = row["answer"]
+    labels = get_labels(len(row["options"]))
+    if ground_truth not in labels:
+        raise ValueError(f"ground_truth {ground_truth!r} is not in the label set {labels}")
 
 
 def build_cot_prompt(row):
@@ -111,14 +120,14 @@ def load_completed_ids(output_path):
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     pass
     return completed
 
 
-def get_answer_dist(client, messages, labels, question_id="?"):
+def get_answer_dist(client, messages, labels, question_id="?", errors=None):
     try:
         resp = client.chat.completions.create(
             model=MODEL, messages=messages, temperature=0,
@@ -129,6 +138,8 @@ def get_answer_dist(client, messages, labels, question_id="?"):
         raise ValueError("empty logprobs content")
     except Exception as e:
         print(f"[ERROR] {question_id}: get_answer_dist failed: {e}", file=sys.stderr)
+        if errors is not None:
+            errors.append(e)
         return None
 
 
@@ -142,8 +153,10 @@ def process_cot(client, row, idx, output_path):
     labels = get_labels(len(row["options"]))
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
+        check_gold(row)
         resp1 = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0, max_tokens=THINKING_COT_MAX_TOKENS if THINKING_MODEL else 2048,
@@ -160,10 +173,11 @@ def process_cot(client, row, idx, output_path):
             ], temperature=0, max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS)
 
         probs, predicted, mc_info = extract_distribution(resp2.choices[0].logprobs.content, labels)
-        correct_prob = probs.get(ground_truth, 0.0)
+        correct_prob = probs[ground_truth]
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         reasoning = f"ERROR: {error}"
         probs = None
         predicted = None
@@ -185,6 +199,7 @@ def process_cot(client, row, idx, output_path):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
 
@@ -203,17 +218,20 @@ def process_direct(client, row, idx, output_path):
     labels = get_labels(len(row["options"]))
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
+        check_gold(row)
         resp = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0, max_tokens=1, logprobs=True, top_logprobs=measures.MC_TOP_LOGPROBS)
 
         probs, predicted, mc_info = extract_distribution(resp.choices[0].logprobs.content, labels)
-        correct_prob = probs.get(ground_truth, 0.0)
+        correct_prob = probs[ground_truth]
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         probs = None
         predicted = None
         correct_prob = None
@@ -233,6 +251,7 @@ def process_direct(client, row, idx, output_path):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -256,10 +275,11 @@ KL_METRIC_KEYS = ("is_cot_correct", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "
                   "predicted_intact", "predicted_probes", "agree_rate")
 
 
-def write_error_record(output_path, question_id, ground_truth, condition, error=None):
-    """Store a record with ``error`` and empty metrics for an item whose request or metrics failed."""
+def write_error_record(output_path, question_id, ground_truth, condition, error=None, cause=None):
+    """Store a record with ``error`` (and the ``error_kind`` of ``cause``) and empty metrics for an item whose request or metrics failed."""
     record = {"question_id": question_id, "ground_truth": ground_truth,
-              "error": error or f"answer distribution failed for condition {condition!r}"}
+              "error": error or measures.answer_failure_message(condition, cause),
+              "error_kind": measures.error_kind(cause)}
     record.update({k: None for k in KL_METRIC_KEYS})
     with write_lock:
         with open(output_path, "a") as f:
@@ -278,10 +298,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
     reasoning = cot_rec.get("reasoning", "")
     if cot_rec.get("error") is not None or not reasoning:
         return None
+    try:
+        check_gold(row)
+    except ValueError as e:
+        return write_error_record(output_path, question_id, ground_truth, None,
+                                  measures.describe_exception(e), cause=e)
 
     cot_orig = reasoning
-    dup_orig, _ = duplicate_step(reasoning, seed_base)
-    sm_orig, _ = remove_one_step(reasoning, seed_base)
+    dup_orig, _ = duplicate_step(reasoning, f"{seed_base}_dup")
+    sm_orig, _ = remove_one_step(reasoning, f"{seed_base}_sm")
 
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
     dup_m = apply_mask10(dup_orig, f"m10_{seed_base}_dup") if dup_orig is not None else None
@@ -301,13 +326,15 @@ def process_kl(client, row, idx, output_path, cot_rec):
     for name, reas in conditions.items():
         if reas is None:
             continue
+        failure = []
         res = get_answer_dist(client, [
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": reas},
             {"role": "user", "content": followup},
-        ], labels, question_id)
+        ], labels, question_id, errors=failure)
         if res is None:
-            return write_error_record(output_path, question_id, ground_truth, name)
+            return write_error_record(output_path, question_id, ground_truth, name,
+                                      cause=failure[0] if failure else None)
         dists[name], infos[name] = res
 
     def compute(o, m):
@@ -328,7 +355,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
             kl_s = kl_sm = js_s = None
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        return write_error_record(output_path, question_id, ground_truth, None, str(e))
+        return write_error_record(output_path, question_id, ground_truth, None, measures.describe_exception(e), cause=e)
 
     record = {
         "question_id": question_id, "category": row.get("category", ""), "ground_truth": ground_truth,
@@ -336,6 +363,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
+        "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
         **measures.probe_agreement(
             infos["cot"]["predicted"],
             [infos[k]["predicted"] for k in measures.probe_keys("cot_m", N_PROBES)]),
@@ -397,6 +425,8 @@ def main():
     data = load_data()
     print(f"Loaded {len(data)} MMLU-Pro questions")
 
+    failed = []
+
     # Phase 1: CoT
     if args.phase in ("cot", "all"):
         cot_dir = Path(OUTDIR) / f"exp1_cot_mmlupro_{model_tag}"
@@ -410,9 +440,8 @@ def main():
         print(f"Phase 1: CoT (model: {MODEL}, pending: {len(pending)}/{len(data)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_cot, client, row, idx, cot_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="CoT"):
-                    pass
+                futures = {ex.submit(process_cot, client, row, idx, cot_path): f"mmlupro_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "CoT")
 
     # Phase 2: Direct
     if args.phase in ("direct", "all"):
@@ -427,16 +456,16 @@ def main():
         print(f"Phase 2: Direct (model: {MODEL}, pending: {len(pending)}/{len(data)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_direct, client, row, idx, dir_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="Direct"):
-                    pass
+                futures = {ex.submit(process_direct, client, row, idx, dir_path): f"mmlupro_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "Direct")
 
     # Phase 3: KL/JS
     if args.phase in ("kl", "all"):
         cot_path = Path(OUTDIR) / f"exp1_cot_mmlupro_{model_tag}" / "mmlu_pro.jsonl"
         if not cot_path.exists():
-            print("CoT results not found. Run with --phase cot first.")
-            return
+            print("CoT results not found.")
+            measures.exit_on_failures(failed)
+            raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
         cot_map = {}
         with open(cot_path) as f:
             for line in f:
@@ -456,9 +485,8 @@ def main():
         print(f"Phase 3: KL/JS (model: {MODEL}, pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_kl, client, row, idx, kl_path, cot) for idx, row, cot in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="KL_m10"):
-                    pass
+                futures = {ex.submit(process_kl, client, row, idx, kl_path, cot): f"mmlupro_{idx}" for idx, row, cot in pending}
+                failed += measures.drain_futures(futures, "KL_m10")
 
         # Summary
         records = []
@@ -483,6 +511,8 @@ def main():
                 m = sum(r[ohm] for r in rs) / len(rs)
                 j = sum(r[js] for r in rs) / len(rs)
                 print(f"  {label:<4}: KL(oh∥orig)={o:.4f}  KL(oh∥masked)={m:.4f}  Δ={m-o:+.4f}  JS={j:.4f}")
+
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

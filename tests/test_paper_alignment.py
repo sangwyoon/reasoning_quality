@@ -49,7 +49,7 @@ def test_removal_leaves_every_other_byte(monkeypatch, idx, expected):
 def test_single_step_is_duplicated_and_blank_trace_is_undefined():
     assert paraphrase.duplicate_one_step("only step\n", "k") == ("only step\n\nonly step\n", 0)
     assert paraphrase.duplicate_one_step("  \n ", "k") == (None, -1)
-    assert paraphrase.remove_one_step("only step", "k") == ("", 0)
+    assert paraphrase.remove_one_step("only step", "k") == (None, -1)
 
 
 DUP_RUNNERS = ["run_kl_mask10_gpqa", "run_mmlu_full", "run_mmlu_qwen3",

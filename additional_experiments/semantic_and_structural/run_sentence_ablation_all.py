@@ -367,7 +367,8 @@ def process_item(client, editor, row, cot_rec, output_path, draw=0, editor_model
         qid = row["question_id"]
         print(f"[ERROR] {qid}: {e}", file=sys.stderr)
         record = {"question_id": qid, "ground_truth": cot_rec.get("ground_truth"),
-                  "draw": draw, "error": str(e)}
+                  "draw": draw, "error": measures.describe_exception(e),
+                  "error_kind": measures.error_kind(e)}
         record.update({k: None for k in ITEM_METRIC_KEYS})
     if record is not None:
         record["editor_model"] = editor_model
@@ -423,6 +424,9 @@ def _compute_item(client, editor, row, cot_rec, draw):
 
     if row["mode"] == "mcq":
         ground_truth = cot_rec["ground_truth"]
+        if ground_truth not in row["letters"]:
+            raise ValueError(
+                f"ground_truth {ground_truth!r} is not in the label set {list(row['letters'])}")
     else:
         ground_truth = (cot_rec.get("ground_truth") or row.get("answer_text") or "").strip()
         if not ground_truth:
@@ -488,7 +492,8 @@ def run(client, dataset, args):
     cot_path = Path("results") / cfg["cot_dir"].format(tag=model_tag) / cfg["cot_file"]
     if not cot_path.exists():
         print(f"No CoT: {cot_path}")
-        return
+        measures.exit_on_failures([])
+        raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
     cot_map = {}
     with open(cot_path) as f:
         for line in f:
@@ -517,15 +522,15 @@ def run(client, dataset, args):
             row.get("ground_truth", row.get("answer_text")), require_prompt=dataset == "mmlupro")
     print(f"AblSent[{dataset}] model={MODEL} vocab={VOCAB_SIZE} draw={args.draw} "
           f"pending: {len(pending)}/{len(cot_map)}")
+    failed = []
     if pending:
         editor = make_editor(args.editor_model)
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            futures = [ex.submit(process_item, client, editor,
-                                 row, cot, out_path, args.draw,
-                                 args.editor_model) for row, cot in pending]
-            for _ in tqdm(as_completed(futures), total=len(futures), desc=f"Abl_{dataset}"):
-                pass
+            futures = {ex.submit(process_item, client, editor, row, cot, out_path, args.draw,
+                                 args.editor_model): row["question_id"] for row, cot in pending}
+            failed = measures.drain_futures(futures, f"Abl_{dataset}")
     print_summary(dataset, out_path)
+    measures.exit_on_failures(failed)
 
 
 def load_completed_ids(out_path):
@@ -535,7 +540,8 @@ def load_completed_ids(out_path):
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None and "is_correct_orig" in record:
+                    if measures.is_completed_record(record) and (
+                            "is_correct_orig" in record or measures.is_final_error(record)):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     continue

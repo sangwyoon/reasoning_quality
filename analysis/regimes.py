@@ -7,11 +7,17 @@ training questions only. Code = 2 * [N high] + [R high]
 The adjusted failure probability of a regime is the mean predicted
 probability on the held-out rows when every row is assigned that regime, from
 the penalized logistic predictor of ``analysis.predictive_value`` with the
-``B`` controls (same spline terms, same grouped-CV choice of C on the training
-questions) plus regime indicators. This is
+controls of the chosen ``baseline`` (default ``B*``, the reviewer-requested
+headline baseline: ``B`` plus the gold-answer log-probabilities with their
+product and size interactions; ``B`` is the secondary option; same spline
+terms, same grouped-CV choice of C on the training questions) plus regime
+indicators. This is
 standardization over the held-out covariate distribution. The CI is a cluster
 bootstrap over held-out questions conditional on the fitted model (it does
-not include refitting variability). The estimates are model-based
+not include refitting variability). With the default baseline B*, N is nearly a
+function of the controls (N = logp_gold_intact - logp_gold_q), so the adjusted
+regime probabilities extrapolate to covariate combinations that cannot occur.
+The estimates are model-based
 associations within an additive spline-logit specification; they are not causal
 effects of N or R.
 """
@@ -24,10 +30,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from analysis.jsonutil import dumps_strict
 
 from analysis import predictive_value as pv
 from analysis.predictive_value import (
-    BASE_CAT, BASE_LINEAR, BASE_SPLINE, CI_LEVEL,
+    BASE_CAT, BASE_LINEAR, BASE_SPLINE, BASELINE_ROLES, CI_LEVEL, HEADLINE_BASELINE, STAR_SPLINE,
     cluster_bootstrap_means, resample_question_indices, split_questions,
 )
 
@@ -85,11 +92,19 @@ def _with_indicators(df: pd.DataFrame, codes: np.ndarray) -> pd.DataFrame:
                         for k, col in enumerate(REGIME_COLS, start=1)})
 
 
+def _baseline_spline(baseline: str) -> list:
+    if baseline not in BASELINE_ROLES:
+        raise ValueError(f'baseline must be one of {sorted(BASELINE_ROLES)}, got {baseline!r}')
+    return BASE_SPLINE + (STAR_SPLINE if baseline == 'B*' else [])
+
+
 def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
                                test_frac: float | None = None,
-                               n_boot: int | None = None, *, cfg: pv.Config | None = None) -> dict:
+                               n_boot: int | None = None, *, cfg: pv.Config | None = None,
+                               baseline: str = HEADLINE_BASELINE) -> dict:
     """Return thresholds, raw rates and adjusted probabilities with CIs."""
     cfg = _config(cfg, seed=seed, test_frac=test_frac, n_boot=n_boot)
+    base_spline = _baseline_spline(baseline)
     train, test, split = _split(data, cfg)
     if train['y'].nunique() != 2:
         raise ValueError('regime logistic fit requires both failure outcomes in training')
@@ -97,8 +112,9 @@ def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
 
     codes_train = regime_codes(train, thr)
     train = _with_indicators(train, codes_train)
-    spec = (BASE_SPLINE, BASE_LINEAR + REGIME_COLS, BASE_CAT)
-    C = pv.select_c(train, spec, cfg)
+    spec = (base_spline, BASE_LINEAR + REGIME_COLS, BASE_CAT)
+    c_details = {}
+    C = pv.select_c(train, spec, cfg, c_details)
     cols = tuple(pv._varying(train, c) for c in spec)
     model = pv._make_pipeline(*cols, C, cfg).fit(train, train["y"])
 
@@ -124,19 +140,20 @@ def adjusted_failure_by_regime(data: pd.DataFrame, seed: int | None = None,
             "regime_observed_in_training": bool((codes_train == k).any()),
         }
     return {"thresholds_from_train": thr, "chosen_c": C, "regimes": out,
+            'baseline': baseline, 'baseline_role': BASELINE_ROLES[baseline],
             'config': asdict(cfg), 'split': split, 'median_ties': 'low',
             'bootstrap_seed': bootstrap_seed, 'ci_level': CI_LEVEL,
             'standardization': 'assign each regime to every held-out row; average over the same held-out controls',
-            'model_spec': {'spline': list(BASE_SPLINE), 'linear': list(BASE_LINEAR + REGIME_COLS),
+            'model_spec': {'baseline': baseline, 'spline': list(base_spline), 'linear': list(BASE_LINEAR + REGIME_COLS),
                            'categorical': list(BASE_CAT)},
             'fitted_features': dict(zip(('spline', 'linear', 'categorical'), cols)),
-            'inner_folds_used': min(cfg.inner_folds, train['question_id'].nunique()),
+            'inner_folds_usable': c_details['inner_folds_usable'],  # folds scored (both classes in the training part)
             'counts': {'train_rows': len(train), 'heldout_rows': len(test),
                        'train_questions': len(split['train_question_ids']),
                        'heldout_questions': len(split['heldout_question_ids']),
                        'train_failure_prevalence': float(train['y'].mean()),
                        'heldout_failure_prevalence': float(test['y'].mean())},
-            "ci_note": "95% percentile cluster bootstrap over held-out questions, conditional on the fitted model; no refitting or edit regeneration"}
+            "ci_note": "95% percentile cluster bootstrap over held-out questions, conditional on the fitted model; no refitting or edit regeneration. With B* the N split is nearly a function of the controls (N = logp_gold_intact - logp_gold_q), so adjusted regime probabilities extrapolate to covariate combinations that cannot occur"}
 
 
 def quintile_cutpoints(train: pd.DataFrame) -> dict:
@@ -184,9 +201,10 @@ def heldout_quintile_grid(data: pd.DataFrame, seed: int | None = None,
         n_heldout_rows=len(test), n_heldout_questions=test['question_id'].nunique())
 
 
-def build_report(data: pd.DataFrame, cfg: pv.Config, preparation_info=None) -> dict:
+def build_report(data: pd.DataFrame, cfg: pv.Config, preparation_info=None,
+                 baseline: str = HEADLINE_BASELINE) -> dict:
     cfg = _config(cfg)
-    adjusted = adjusted_failure_by_regime(data, cfg=cfg)
+    adjusted = adjusted_failure_by_regime(data, cfg=cfg, baseline=baseline)
     grid = heldout_quintile_grid(data, cfg=cfg)
     return dict(config=asdict(cfg),
         configuration_note='Defaults: cubic B-splines with five uniform knots, C chosen from the grid by five question-grouped folds, seed 0.',
@@ -199,12 +217,13 @@ def build_report(data: pd.DataFrame, cfg: pv.Config, preparation_info=None) -> d
 
 def write_outputs(report: dict, out: Path):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
-    (out/'report.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
-    (out/'split.json').write_text(json.dumps(dict(report['split'],
-        seed=report['config']['seed'], test_frac=report['config']['test_frac']), indent=2)+'\n')
+    (out/'report.json').write_text(dumps_strict(report)+'\n')
+    (out/'split.json').write_text(dumps_strict(dict(report['split'],
+        seed=report['config']['seed'], test_frac=report['config']['test_frac']))+'\n')
     pd.DataFrame(report['panel_c_heldout_quintiles']['cells']).to_csv(out/'quintile_grid.csv', index=False)
-    rows = [dict(regime=label, **row)
-            for label, row in report['panel_d_adjusted_regimes']['regimes'].items()]
+    panel = report['panel_d_adjusted_regimes']
+    rows = [dict(regime=label, baseline=panel['baseline'], baseline_role=panel['baseline_role'], **row)
+            for label, row in panel['regimes'].items()]
     pd.DataFrame(rows).to_csv(out/'adjusted_regimes.csv', index=False)
 
 
@@ -220,6 +239,8 @@ def parse_args(argv=None):
     parser.add_argument('--degree', type=int, default=pv.DEFAULT_DEGREE, help='spline degree')
     parser.add_argument('--c-grid', type=float, nargs='+', default=list(pv.DEFAULT_C_GRID), help='inverse L2 strengths')
     parser.add_argument('--inner-folds', type=int, default=pv.DEFAULT_INNER_FOLDS, help='training grouped-CV folds')
+    parser.add_argument('--baseline', choices=sorted(BASELINE_ROLES), default=HEADLINE_BASELINE,
+                        help='controls: B* (reviewer-requested headline) or B (secondary)')
     parser.add_argument('--n-boot', type=int, default=pv.DEFAULT_N_BOOT, help='held-out question bootstrap replicates')
     return parser.parse_args(argv)
 
@@ -230,7 +251,7 @@ def main(argv=None):
         degree=args.degree, c_grid=tuple(args.c_grid), inner_folds=args.inner_folds,
         n_boot=args.n_boot, n_splits=0)
     data, info = pv.prepare(pv.load_records(args.input))
-    write_outputs(build_report(data, cfg, info), Path(args.out))
+    write_outputs(build_report(data, cfg, info, args.baseline), Path(args.out))
     return 0
 
 

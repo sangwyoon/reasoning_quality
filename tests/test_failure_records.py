@@ -218,7 +218,9 @@ def test_mc_kl_metric_failure_is_error_record(tmp_path, monkeypatch, name):
     rec = _kl(module, client(_zero_gold), out, {"reasoning": TRACE})
     assert "positive" in rec["error"] and rec["kl_oh_cot"] is None
     assert json.loads(out.read_text())["error"] == rec["error"]
-    assert module.load_completed_ids(out) == set()
+    # zero_tail_mass is a deterministic rejection: resume counts it as completed
+    assert rec["error_kind"] == "zero_tail_mass"
+    assert module.load_completed_ids(out) == {rec["question_id"]}
 
 
 def test_gpqa_mask_runner_stops_on_cot_record_for_another_prompt(tmp_path, monkeypatch):

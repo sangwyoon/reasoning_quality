@@ -195,3 +195,33 @@ def test_open_position_with_rounded_mass_accepted_by_runner_is_accepted():
     p = {'positions': [{'gold_token': ' 4', 'distribution': dist, 'mass': mass}]}
     _, js, _ = diagnostics.event_pair(p, p, ' 4', vocab_size=100)
     assert js == pytest.approx(0, abs=1e-9)
+
+
+def test_single_step_predicate_is_shared_and_covers_legacy_records():
+    legacy = record('legacy', 'q1')
+    legacy.update(n_steps=1, necessity_without_last_step=.5)  # no last_step_defined, SM stored as defined
+    assert legacy['structural']['sm']['defined'] is True
+    flagged = record('flagged', 'q2')
+    flagged.update(last_step_defined=False, necessity_without_last_step=None)
+    multi = record('multi', 'q3')
+    assert diagnostics.is_single_step(legacy) and diagnostics.is_single_step(flagged)
+    assert not diagnostics.is_single_step(multi)
+    last = diagnostics.last_step_summary([legacy, flagged, multi])[0]
+    assert (last['n_paired'], last['n_single_step']) == (1, 2)
+    structural = diagnostics.structural_summary([legacy, flagged, multi])
+    assert structural['n_single_step']['sm'] == 2
+    assert [r['model'] for r in structural['items'] if r['condition'] == 'sm'] == ['multi']
+
+
+def test_delete_that_empties_the_trace_is_counted_and_excluded_from_delete_mean():
+    first, second = record(), record('m2', 'q2')
+    emptied = {**semantic_draw(.01, .05, .6), 'indices': [0, 1, 2], 'delete_empties_trace': True,
+               'edit_fraction': 1.0}
+    first['validation_edits'] = [emptied, semantic_draw(.01, .05, .02)]
+    second['validation_edits'] = [{**semantic_draw(.01, .05, .65), 'indices': [0, 1, 2]}]  # legacy: derived
+    result = diagnostics.semantic_summary([first, second])
+    summary = result['summaries'][0]
+    assert summary['n_delete_empties_trace'] == 2 and summary['n_full_edit_draws'] == 2
+    assert summary['delete_mean_js'] == pytest.approx(.02)
+    assert summary['paraphrase_mean_js'] == pytest.approx(.01)
+    assert result['items'][1]['delete_js'] is None

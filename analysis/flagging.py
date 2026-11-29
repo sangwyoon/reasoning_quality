@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from analysis.jsonutil import dumps_strict
 
 from analysis import predictive_value as pv
 
@@ -114,7 +115,8 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
     for b in budgets:
         reps = bootstrap_difference(test["question_id"], y, risk_conf, risk_log,
                                     b, n_boot, rng)
-        reps = reps[np.isfinite(reps)]
+        # Replicates whose resample has no y = 1 row have an undefined catch rate.
+        n_dropped = int(np.isnan(reps).sum())
         c_conf, c_log = catch_rate(y, risk_conf, b), catch_rate(y, risk_log, b)
         rows.append({
             "budget": float(b), "n_flagged": n_flagged(len(y), b),
@@ -122,9 +124,9 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
             "difference": c_log - c_conf,
             "precision_confidence": precision(y, risk_conf, b),
             "precision_logistic": precision(y, risk_log, b),
-            "difference_ci": ([float(np.percentile(reps, lo_q)),
-                               float(np.percentile(reps, hi_q))]
-                              if len(reps) else None)})
+            "n_boot_dropped": n_dropped, "n_boot_used": int(len(reps) - n_dropped),
+            "difference_ci": ([float(v) for v in np.nanpercentile(reps, [lo_q, hi_q])]
+                              if n_dropped < len(reps) else None)})
     return {"data": info,
             "config": {"seed": seed, "test_frac": test_frac, "n_boot": n_boot,
                        "confidence": confidence, "ci_level": CI_LEVEL},
@@ -146,6 +148,8 @@ def render_markdown(report: dict) -> str:
     for r in report["budgets"]:
         ci = r["difference_ci"]
         ci_s = "NA" if ci is None else f"[{ci[0]:.3f}, {ci[1]:.3f}]"
+        if r["n_boot_dropped"]:
+            ci_s += f" ({r['n_boot_dropped']} undefined replicates dropped)"
         lines.append(f"| {r['budget']:.0%} | {r['n_flagged']} | "
                      f"{r['precision_confidence']:.3f} | {r['precision_logistic']:.3f} | "
                      f"{r['catch_confidence']:.3f} | {r['catch_logistic']:.3f} | "
@@ -155,7 +159,7 @@ def render_markdown(report: dict) -> str:
 
 def write_outputs(report: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / "flagging.json").write_text(json.dumps(report, indent=2))
+    (out / "flagging.json").write_text(dumps_strict(report))
     (out / "flagging.md").write_text(render_markdown(report))
 
 

@@ -148,3 +148,19 @@ def test_legacy_overrides_and_invalid_inputs():
         regimes.heldout_quintile_grid(data.assign(y=.5))
     with pytest.raises(ValueError, match='both failure outcomes'):
         regimes.adjusted_failure_by_regime(data.assign(y=0), cfg=FAST)
+
+
+def test_reports_usable_inner_folds_from_select_c_not_configured_count(monkeypatch):
+    def fake_select_c(train, spec, cfg, details=None):
+        details['inner_folds_usable'] = 1
+        return cfg.c_grid[0]
+
+    monkeypatch.setattr(pv, 'select_c', fake_select_c)
+    out = regimes.adjusted_failure_by_regime(prepared(), cfg=FAST)
+    assert out['inner_folds_usable'] == 1 and FAST.inner_folds == 2
+    assert 'inner_folds_used' not in out
+
+
+def test_inner_folds_usable_is_reported_in_real_run():
+    out = regimes.adjusted_failure_by_regime(prepared(), cfg=FAST)
+    assert 1 <= out['inner_folds_usable'] <= FAST.inner_folds

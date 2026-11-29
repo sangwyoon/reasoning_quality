@@ -104,9 +104,9 @@ def test_remove_one_step_reproducible_and_varies():
     assert len({remove_one_step(TRACE, i)[1] for i in range(40)}) > 1
 
 
-def test_remove_one_step_single_trace_leaves_empty_reasoning():
-    assert remove_one_step("only one paragraph", "k") == ("", 0)
-    assert remove_one_step("  only one paragraph\n", "k") == ("  \n", 0)
+def test_remove_one_step_single_step_trace_is_undefined():
+    assert remove_one_step("only one paragraph", "k") == (None, -1)
+    assert remove_one_step("  only one paragraph\n", "k") == (None, -1)
     assert remove_one_step("", "k") == (None, -1)
 
 

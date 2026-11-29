@@ -35,11 +35,13 @@ def _run(tmp_path, reasoning, **extra):
     return rec, client
 
 
-def test_single_step_removal_evaluates_empty_trace(tmp_path):
+def test_single_step_removal_is_undefined_not_evaluated(tmp_path, monkeypatch):
+    monkeypatch.setattr(R, "remove_one_step", lambda reasoning, seed: (None, -1))
     rec, client = _run(tmp_path, "just one paragraph of reasoning here")
-    assert rec["kl_oh_sm"] is not None and rec["kl_oh_sm_m"] is not None and rec["js_sm_smm"] == 0
+    assert rec["sm_defined"] is False and rec["dup_defined"] is True
+    assert rec["kl_oh_sm"] is None and rec["kl_oh_sm_m"] is None and rec["js_sm_smm"] is None
     assert rec["kl_oh_cot"] is not None and rec["kl_oh_dup_m"] is not None
-    assert client.n_calls == 6  # cot, cot_m, dup, dup_m, empty, masked empty
+    assert client.n_calls == 4  # cot, cot_m, dup, dup_m; no empty trace is sent
 
 
 def test_sm_condition_present_for_multi_step_trace(tmp_path):

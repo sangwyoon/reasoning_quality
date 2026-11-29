@@ -94,3 +94,25 @@ def test_report_gives_precision_and_recall():
         assert r["precision_logistic"] == pytest.approx(caught / r["n_flagged"])
         assert 0 <= r["precision_confidence"] <= 1
     assert "precision" in fl.render_markdown(rep)
+
+
+def test_undefined_replicates_are_dropped_counted_and_do_not_poison_interval(monkeypatch):
+    def fake(question_ids, y, risk_a, risk_b, budget, n_boot, rng):
+        reps = np.linspace(-0.1, 0.1, n_boot)
+        reps[:7] = np.nan  # resamples without any y = 1 row
+        return reps
+
+    monkeypatch.setattr(fl, "bootstrap_difference", fake)
+    rep = run(make_records(n_q=100))
+    for r in rep["budgets"]:
+        assert r["n_boot_dropped"] == 7 and r["n_boot_used"] == 200 - 7
+        lo, hi = r["difference_ci"]
+        assert np.isfinite(lo) and np.isfinite(hi) and lo < hi
+    assert "undefined replicates dropped" in fl.render_markdown(rep)
+
+
+def test_all_replicates_undefined_gives_no_interval(monkeypatch):
+    monkeypatch.setattr(fl, "bootstrap_difference",
+                        lambda *a, **k: np.full(a[5], np.nan))
+    rep = run(make_records(n_q=100))
+    assert all(r["difference_ci"] is None and r["n_boot_used"] == 0 for r in rep["budgets"])

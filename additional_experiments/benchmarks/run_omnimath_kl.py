@@ -7,11 +7,10 @@ import random
 import argparse
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
 from llm_client import create_client, make_model_tag, get_tokenizer, thinking_trace, raw_teacher_force_step, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation
 import measures
@@ -132,19 +131,35 @@ def load_completed_ids(output_path):
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     continue
     return completed
 
 
+def gold_answer(row):
+    """Stripped gold answer, or None when it is missing or empty (never the string "None")."""
+    answer = row.get("answer")
+    answer = "" if answer is None else str(answer).strip()
+    return answer or None
+
+
+def invalid_gold_record(output_path, question_id):
+    """Error record (no error_kind) for a row without a usable gold answer; any phase."""
+    return write_error_record(output_path, question_id, None, ValueError("missing or empty gold answer"),
+                              KL_METRIC_KEYS)
+
+
 def process_cot(client, row, idx, output_path):
     question_id = f"omni_{idx}"
     problem = row["problem"]
-    correct_answer = str(row["answer"]).strip()
+    correct_answer = gold_answer(row)
+    if correct_answer is None:
+        return invalid_gold_record(output_path, question_id)
 
     error = None
+    error_kind = None
     reasoning = ""
     generated_answer = ""
     try:
@@ -184,7 +199,8 @@ def process_cot(client, row, idx, output_path):
         is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         is_correct = None
         correct_prob = None
         correct_tail_mass = None
@@ -202,6 +218,7 @@ def process_cot(client, row, idx, output_path):
         "correct_prob": correct_prob,
         "correct_tail_mass": correct_tail_mass,
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
     with write_lock:
@@ -213,9 +230,12 @@ def process_cot(client, row, idx, output_path):
 def process_direct(client, row, idx, output_path):
     question_id = f"omni_{idx}"
     problem = row["problem"]
-    correct_answer = str(row["answer"]).strip()
+    correct_answer = gold_answer(row)
+    if correct_answer is None:
+        return invalid_gold_record(output_path, question_id)
 
     error = None
+    error_kind = None
     generated_answer = ""
     is_correct = None
     correct_tail_mass = None
@@ -238,7 +258,8 @@ def process_direct(client, row, idx, output_path):
         is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         kl_direct = None
         is_correct = None
         correct_tail_mass = None
@@ -250,6 +271,7 @@ def process_direct(client, row, idx, output_path):
         "is_correct": is_correct, "correct": is_correct,
         "is_correct_method": ("judge" if JUDGE else "exact_numeric") if is_correct is not None else None,
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -261,7 +283,8 @@ def process_direct(client, row, idx, output_path):
 def write_error_record(output_path, question_id, correct_answer, exc, metric_keys):
     """Report a failed item on stderr and store a record with ``error`` and empty metrics."""
     print(f"[ERROR] {question_id}: {exc}", file=sys.stderr)
-    record = {"question_id": question_id, "ground_truth": correct_answer, "error": str(exc)}
+    record = {"question_id": question_id, "ground_truth": correct_answer, "error": measures.describe_exception(exc),
+              "error_kind": measures.error_kind(exc)}
     record.update({k: None for k in metric_keys})
     with write_lock:
         with open(output_path, "a") as f:
@@ -277,10 +300,9 @@ KL_METRIC_KEYS = ("kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "kl_oh_dup", "kl_oh
 def process_kl(client, row, idx, output_path, cot_rec):
     question_id = f"omni_{idx}"
     problem = row["problem"]
-    correct_answer = str(row["answer"]).strip()
-    if not correct_answer:
-        return write_error_record(output_path, question_id, correct_answer,
-                                  ValueError("empty gold answer"), KL_METRIC_KEYS)
+    correct_answer = gold_answer(row)
+    if correct_answer is None:
+        return invalid_gold_record(output_path, question_id)
 
     reasoning = cot_rec.get("reasoning", "")
     if cot_rec.get("error") is not None or not reasoning:
@@ -290,8 +312,8 @@ def process_kl(client, row, idx, output_path, cot_rec):
     seed_base = f"{SEED}_{question_id}"
 
     cot_orig = reasoning
-    dup_orig, _ = duplicate_step(reasoning, seed_base)
-    sm_orig, _ = remove_one_step(reasoning, seed_base)
+    dup_orig, _ = duplicate_step(reasoning, f"{seed_base}_dup")
+    sm_orig, _ = remove_one_step(reasoning, f"{seed_base}_sm")
 
     cot_m = apply_mask10(cot_orig, f"m10_{seed_base}_cot")
 
@@ -355,6 +377,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
+        "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
         "tail_mass": tail_masses,
     }
     with write_lock:
@@ -407,6 +430,8 @@ def main():
     data = list(dataset)
     print(f"Total: {len(data)}")
 
+    failed = []
+
     # Phase 1: CoT
     if args.phase in ("cot", "all"):
         cot_dir = Path(OUTDIR) / f"exp1_cot_omni_{model_tag}"
@@ -421,9 +446,8 @@ def main():
         print(f"Phase 1: CoT (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_cot, client, row, idx, cot_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="CoT"):
-                    pass
+                futures = {ex.submit(process_cot, client, row, idx, cot_path): f"omni_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "CoT")
 
     # Phase 2: Direct (teacher forcing KL)
     if args.phase in ("direct", "all"):
@@ -439,16 +463,16 @@ def main():
         print(f"Phase 2: Direct KL (model: {MODEL}, pending: {len(pending)}/{len(data)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_direct, client, row, idx, dir_path) for idx, row in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="Direct"):
-                    pass
+                futures = {ex.submit(process_direct, client, row, idx, dir_path): f"omni_{idx}" for idx, row in pending}
+                failed += measures.drain_futures(futures, "Direct")
 
     # Phase 3: KL/JS
     if args.phase in ("kl", "all"):
         cot_path = Path(OUTDIR) / f"exp1_cot_omni_{model_tag}" / "omni.jsonl"
         if not cot_path.exists():
-            print("CoT not found.")
-            return
+            print("CoT results not found.")
+            measures.exit_on_failures(failed)
+            raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
         cot_map = {}
         with open(cot_path) as f:
             for line in f:
@@ -469,9 +493,8 @@ def main():
         print(f"Phase 2: KL/JS (pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_kl, client, row, idx, kl_path, cot) for idx, row, cot in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="KL_m10"):
-                    pass
+                futures = {ex.submit(process_kl, client, row, idx, kl_path, cot): f"omni_{idx}" for idx, row, cot in pending}
+                failed += measures.drain_futures(futures, "KL_m10")
 
         records = []
         with open(kl_path) as f:
@@ -496,6 +519,8 @@ def main():
                 m = sum(r[ohm] for r in rs) / len(rs)
                 j = sum(r[js] for r in rs) / len(rs)
                 print(f"  {label:<4}: KL(oh∥orig)={o:.4f}  KL(oh∥masked)={m:.4f}  Δ={m-o:+.4f}  JS={j:.4f}")
+
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

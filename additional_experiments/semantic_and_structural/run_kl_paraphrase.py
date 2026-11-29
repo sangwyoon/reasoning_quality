@@ -68,7 +68,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     continue
@@ -329,6 +329,7 @@ def main():
         print(f"  KL(CoT ∥ Direct):        {sum(r['kl_cot_direct'] for r in records)/n:.4f}")
         print(f"  KL(Para ∥ Direct):       {sum(r['kl_para_direct'] for r in records)/n:.4f}")
         print(f"  JS(CoT ∥ Para):          {sum(r['js_cot_para'] for r in records)/n:.4f}")
+    measures.exit_on_failures([])
 
 
 if __name__ == "__main__":

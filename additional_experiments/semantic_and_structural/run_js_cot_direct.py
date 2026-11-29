@@ -69,7 +69,7 @@ def load_completed_ids(output_path: Path) -> set:
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     continue
@@ -155,7 +155,8 @@ def process_item(client, row, idx, output_path, cot_rec):
         question_id = f"math_t_{idx}"
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         record = {"question_id": question_id, "type": row.get("type", ""),
-                  "ground_truth": gold_answer(row), "error": str(e)}
+                  "ground_truth": gold_answer(row),
+                  "error": measures.describe_exception(e), "error_kind": measures.error_kind(e)}
         record.update({k: None for k in ITEM_METRIC_KEYS})
         with write_lock:
             with open(output_path, "a") as f:
@@ -255,7 +256,8 @@ def main():
     cot_map = load_cot_results(model_tag)
     if not cot_map:
         print(f"No CoT results: exp1_cot_math_t_{model_tag}")
-        return
+        measures.exit_on_failures([])
+        raise SystemExit(f"CoT results not found: exp1_cot_math_t_{model_tag}; run --phase cot first")
     print(f"Loaded {len(cot_map)} CoT records")
 
     output_dir = Path("results") / f"js_cot_direct_math_t_{model_tag}"
@@ -283,10 +285,9 @@ def main():
         return
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = [executor.submit(process_item, client, row, idx, output_path, cot)
-                   for idx, row, cot in pending]
-        for _ in tqdm(as_completed(futures), total=len(futures), desc="JS_cd"):
-            pass
+        futures = {executor.submit(process_item, client, row, idx, output_path, cot): f"math_t_{idx}"
+                   for idx, row, cot in pending}
+        failed = measures.drain_futures(futures, "JS_cd")
 
     # Summary
     records = []
@@ -315,6 +316,7 @@ def main():
             print(f"  wrong({nw:>3}): JS(CoT,Dir)={sum(r['js_cot_direct'] for r in wrong)/nw:.4f}  "
                   f"KL(oh∥CoT)={sum(r['kl_onehot_cot'] for r in wrong)/nw:.4f}  "
                   f"KL(oh∥Dir)={sum(r['kl_onehot_direct'] for r in wrong)/nw:.4f}")
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

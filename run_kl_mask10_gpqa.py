@@ -5,18 +5,16 @@ Qwen3 thinking model support: --thinking-model flag.
 """
 
 import json
-import math
 import os
 import random
 import argparse
 import sys
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from datasets import load_dataset
-from tqdm import tqdm
 
 from llm_client import reasoning_protocol, create_client, make_model_tag, thinking_trace, check_reasoning_support
 from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step
@@ -115,7 +113,7 @@ def js_div(dist_p, dist_q):
     return measures.js_choice(dist_p, dist_q, ANSWER_LABELS)
 
 
-def get_answer_dist(client, messages, question_id="?"):
+def get_answer_dist(client, messages, question_id="?", errors=None):
     try:
         eb = _extra_body(enable_thinking=False)
         kwargs = {}
@@ -130,6 +128,8 @@ def get_answer_dist(client, messages, question_id="?"):
         raise ValueError("empty logprobs content")
     except Exception as e:
         print(f"[ERROR] {question_id}: get_answer_dist failed: {e}", file=sys.stderr)
+        if errors is not None:
+            errors.append(e)
         return None
 
 
@@ -140,7 +140,7 @@ def load_completed_ids(output_path):
             for line in f:
                 try:
                     record = json.loads(line)
-                    if record.get("error") is None:
+                    if measures.is_completed_record(record):
                         completed.add(record["question_id"])
                 except (json.JSONDecodeError, KeyError):
                     pass
@@ -162,6 +162,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
     prompt = build_prompt(row, choices)
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
         # Step 1: Generate reasoning
@@ -192,7 +193,8 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         reasoning = f"ERROR: {error}"
         probs = None
         predicted = None
@@ -213,6 +215,7 @@ def process_cot(client, row, idx, output_path, choices, ground_truth):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
         "reasoning": reasoning,
     }
 
@@ -229,6 +232,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
     prompt = build_prompt(row, choices, DIRECT_TEMPLATE)
 
     error = None
+    error_kind = None
     mc_info = {}
     try:
         eb = _extra_body(enable_thinking=False)
@@ -244,7 +248,8 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        error = str(e)
+        error = measures.describe_exception(e)
+        error_kind = measures.error_kind(e)
         probs = None
         predicted = None
         correct_prob = None
@@ -263,6 +268,7 @@ def process_direct(client, row, idx, output_path, choices, ground_truth):
         "topk_count": mc_info.get("topk_count"),
         "n_choices_missing": mc_info.get("n_missing"),
         "error": error,
+        "error_kind": error_kind,
     }
 
     with write_lock:
@@ -276,10 +282,11 @@ KL_METRIC_KEYS = ("is_cot_correct", "kl_oh_cot", "kl_oh_cot_m", "js_cot_cotm", "
                   "predicted_intact", "predicted_probes", "agree_rate")
 
 
-def write_error_record(output_path, question_id, ground_truth, condition, error=None):
-    """Store a record with ``error`` and empty metrics for an item whose request or metrics failed."""
+def write_error_record(output_path, question_id, ground_truth, condition, error=None, cause=None):
+    """Store a record with ``error`` (and the ``error_kind`` of ``cause``) and empty metrics for an item whose request or metrics failed."""
     record = {"question_id": question_id, "ground_truth": ground_truth,
-              "error": error or f"answer distribution failed for condition {condition!r}"}
+              "error": error or measures.answer_failure_message(condition, cause),
+              "error_kind": measures.error_kind(cause)}
     record.update({k: None for k in KL_METRIC_KEYS})
     with write_lock:
         with open(output_path, "a") as f:
@@ -299,8 +306,8 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
         return None
 
     cot_original = reasoning
-    dup_original, _ = duplicate_step(reasoning, seed_base)
-    sm_original, _ = remove_one_step(reasoning, seed_base)
+    dup_original, _ = duplicate_step(reasoning, f"{seed_base}_dup")
+    sm_original, _ = remove_one_step(reasoning, f"{seed_base}_sm")
 
     cot_masked = apply_mask10(cot_original, f"m10_{seed_base}_cot")
     dup_masked = apply_mask10(dup_original, f"m10_{seed_base}_dup") if dup_original is not None else None
@@ -322,13 +329,15 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
     for name, reas in conditions.items():
         if reas is None:
             continue
+        failure = []
         res = get_answer_dist(client, [
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": reas},
             {"role": "user", "content": ANSWER_FOLLOWUP},
-        ], question_id)
+        ], question_id, errors=failure)
         if res is None:
-            return write_error_record(output_path, question_id, ground_truth, name)
+            return write_error_record(output_path, question_id, ground_truth, name,
+                                      cause=failure[0] if failure else None)
         dists[name], infos[name] = res
 
     def compute(o, m):
@@ -349,7 +358,7 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
             kl_s = kl_sm = js_s = None
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
-        return write_error_record(output_path, question_id, ground_truth, None, str(e))
+        return write_error_record(output_path, question_id, ground_truth, None, measures.describe_exception(e), cause=e)
 
     record = {
         "question_id": question_id,
@@ -359,6 +368,7 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
         "kl_oh_dup": kl_d, "kl_oh_dup_m": kl_dm, "js_dup_dupm": js_d,
         "kl_oh_sm": kl_s, "kl_oh_sm_m": kl_sm, "js_sm_smm": js_s,
+        "dup_defined": dup_original is not None, "sm_defined": sm_original is not None,
         **measures.probe_agreement(
             infos["cot"]["predicted"],
             [infos[k]["predicted"] for k in measures.probe_keys("cot_m", N_PROBES)]),
@@ -429,6 +439,8 @@ def main():
 
     print(f"Loaded {len(shuffled)} GPQA questions (thinking_model={THINKING_MODEL})")
 
+    failed = []
+
     # Phase 1: CoT
     if args.phase in ("cot", "all"):
         cot_dir = Path("results") / f"exp1_cot_gpqa_{model_tag}"
@@ -443,10 +455,9 @@ def main():
         print(f"Phase 1: CoT (model: {MODEL}, pending: {len(pending)}/{len(shuffled)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_cot, client, row, idx, cot_path, ch, gt)
-                           for idx, row, ch, gt in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="CoT"):
-                    pass
+                futures = {ex.submit(process_cot, client, row, idx, cot_path, ch, gt): f"gpqa_{idx}"
+                           for idx, row, ch, gt in pending}
+                failed += measures.drain_futures(futures, "CoT")
 
     # Phase 2: Direct
     if args.phase in ("direct", "all"):
@@ -462,17 +473,17 @@ def main():
         print(f"Phase 2: Direct (model: {MODEL}, pending: {len(pending)}/{len(shuffled)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_direct, client, row, idx, dir_path, ch, gt)
-                           for idx, row, ch, gt in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="Direct"):
-                    pass
+                futures = {ex.submit(process_direct, client, row, idx, dir_path, ch, gt): f"gpqa_{idx}"
+                           for idx, row, ch, gt in pending}
+                failed += measures.drain_futures(futures, "Direct")
 
     # Phase 3: KL/JS
     if args.phase in ("kl", "all"):
         cot_path = Path("results") / f"exp1_cot_gpqa_{model_tag}" / "gpqa.jsonl"
         if not cot_path.exists():
-            print("CoT results not found. Run with --phase cot first.")
-            return
+            print("CoT results not found.")
+            measures.exit_on_failures(failed)
+            raise SystemExit(f"CoT results not found: {cot_path}; run --phase cot first")
         cot_map = {}
         with open(cot_path) as f:
             for line in f:
@@ -493,10 +504,9 @@ def main():
         print(f"Phase 3: KL/JS (model: {MODEL}, pending: {len(pending)})")
         if pending:
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                futures = [ex.submit(process_kl, client, row, idx, kl_path, cot, ch, gt)
-                           for idx, row, ch, gt, cot in pending]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="KL_m10"):
-                    pass
+                futures = {ex.submit(process_kl, client, row, idx, kl_path, cot, ch, gt): f"gpqa_{idx}"
+                           for idx, row, ch, gt, cot in pending}
+                failed += measures.drain_futures(futures, "KL_m10")
 
         records = []
         with open(kl_path) as f:
@@ -520,6 +530,8 @@ def main():
                 m = sum(r[ohm] for r in rs) / len(rs)
                 j = sum(r[js] for r in rs) / len(rs)
                 print(f"  {label:<4}: KL(oh∥orig)={o:.4f}  KL(oh∥masked)={m:.4f}  Δ={m-o:+.4f}  JS={j:.4f}")
+
+    measures.exit_on_failures(failed)
 
 
 if __name__ == "__main__":

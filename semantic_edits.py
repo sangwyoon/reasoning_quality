@@ -303,7 +303,8 @@ def build_draw(
 ) -> Dict[str, object]:
     """One random draw: a single index set shared by all three edits.
 
-    Returns ``{"seed", "n_sentences", "indices", "original", "paraphrase",
+    Returns ``{"seed", "n_sentences", "n_selected", "edit_fraction",
+    "delete_empties_trace", "indices", "original", "paraphrase",
     "meaning_breaking", "delete"}``; ``original`` is the rejoined unedited
     segments. Deterministic given (trace, seed, draw) and ``llm``; only the
     requested draw calls ``llm``.
@@ -322,9 +323,15 @@ def build_draw(
             pairs[index][name]=replacement
             return replacement
         versions[name]=apply_edits(trace,indices,record_edit,segments)
+    n_sentences = len(segments)
     return {
         "seed": draw_seed,
-        "n_sentences": len(segments),
+        "n_sentences": n_sentences,
+        "n_selected": len(indices),
+        "edit_fraction": len(indices) / n_sentences if n_sentences else 0.0,
+        # With max(1, ...) every sentence of a very short trace can be selected,
+        # so the delete variant is then an empty trace.
+        "delete_empties_trace": n_sentences > 0 and len(indices) == n_sentences,
         "indices": indices,
         "original": "".join(segments),
         **versions,

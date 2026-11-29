@@ -265,3 +265,80 @@ def test_identical_selections_leave_r_empty_in_predictive_tables(results, tmp_pa
     empty = {(m, q) for m, q, r in zip(records["model"], records["question_id"], records["R"])
              if pd.isna(r)}
     assert empty == same
+
+
+def test_overlapping_selections_blank_r_and_count_is_reported(results, tmp_path, capsys):
+    out = tmp_path / "tables"
+    assemble.main(_args(results, out, "--validation-draw", "1", "--robustness", "neg",
+                        "--robustness-draw", "0", "--agree-rate", str(results / "agree.csv"),
+                        "--tables", "predictive_value"))
+    records = pd.read_csv(out / "predictive_value.csv")
+    base = results / "results"
+    overlap = set()
+    for model in MODELS:
+        tag = assemble.make_model_tag(model)
+        draws = [{r["question_id"]: r["sel_indices"] for r in map(json.loads, (
+            base / f"abl_sent_mmlu_{tag}{suffix}" / "abl_sent.jsonl").read_text().splitlines())}
+            for suffix in ("", "_draw1")]
+        overlap |= {(model, q) for q in draws[0]
+                    if set(draws[0][q]) & set(draws[1].get(q, []))}
+    empty = {(m, q) for m, q, r in zip(records["model"], records["question_id"], records["R"])
+             if pd.isna(r)}
+    assert empty == overlap
+    assert "share a selected sentence" in capsys.readouterr().err
+
+
+def test_read_records_rejects_conflicting_successes(tmp_path):
+    path = tmp_path / "a.jsonl"
+    rows = [{"question_id": "q", "ground_truth": "A", "prompt_sha256": "x"},
+            {"question_id": "q", "ground_truth": "A", "prompt_sha256": "x", "n": 2}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert assemble.read_records(tmp_path)[0]["q"]["n"] == 2
+    rows[1]["prompt_sha256"] = "y"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(SystemExit, match="prompt_sha256"):
+        assemble.read_records(tmp_path)
+    rows[1].update(prompt_sha256="x", ground_truth="B")
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(SystemExit, match="ground_truth"):
+        assemble.read_records(tmp_path)
+
+
+def test_read_records_reports_error_kind_of_error_only_items(tmp_path):
+    rows = [{"question_id": "ok", "error": None},
+            {"question_id": "ok", "error": "boom", "error_kind": "api_error"},   # has a good record
+            {"question_id": "a", "error": "x", "error_kind": "zero_tail_mass"},
+            {"question_id": "b", "error": "y", "error_kind": "api_error"},
+            {"question_id": "b", "error": "y", "error_kind": "zero_tail_mass"},   # last kind wins
+            {"question_id": "c", "error": "legacy"}]                              # no error_kind
+    (tmp_path / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    good, failed = assemble.read_records(tmp_path)
+    assert set(good) == {"ok"}
+    assert failed == {"a": "zero_tail_mass", "b": "zero_tail_mass", "c": "unknown"}
+
+
+def test_assembly_json_counts_error_kinds_per_model_and_benchmark(results, tmp_path, capsys):
+    copy = tmp_path / "copy"
+    shutil.copytree(results, copy)
+    extra = [{"question_id": "gone1", "error": "x", "error_kind": "zero_tail_mass"},
+             {"question_id": "gone2", "error": "y", "error_kind": "api_error"},
+             {"question_id": "gone3", "error": "z"}]
+    target = copy / "results" / "kl_mask10_mmlu_fam-1b" / "kl_mask10.jsonl"
+    with open(target, "a") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in extra))
+    out = tmp_path / "tables"
+    assert assemble.main(_args(copy, out, "--validation-draw", "1", "--robustness", "mask10",
+                               "--subtask-field", "mmlu=subject",
+                               "--agree-rate", str(copy / "agree.csv"),
+                               "--tables", "table4", "scale_fits")) == 0
+    saved = json.loads((out / "assembly.json").read_text(), parse_constant=_reject)
+    rows = {(r["source"], r["model"], r["benchmark"]): r for r in saved["error_only_items_by_error_kind"]}
+    mine = rows[("scale", "org/fam-1b", "mmlu")]
+    assert mine["error_kinds"] == {"zero_tail_mass": 1, "api_error": 1, "unknown": 1}
+    assert mine["n_items"] == 3
+    assert rows[("scale", "org/fam-3b", "mmlu")]["n_items"] == 0
+    assert "zero_tail_mass" in capsys.readouterr().err
+
+
+def _reject(name):
+    raise AssertionError(f"non-strict JSON constant {name}")

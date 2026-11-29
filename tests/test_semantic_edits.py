@@ -248,3 +248,19 @@ def test_token_counts_recorded():
 def test_n_samples_must_be_positive():
     with pytest.raises(ValueError):
         S.build_perturbation_set("A b.", seed=0, llm=_fake(), n_samples=0)
+
+
+def test_draw_records_selection_size_and_fraction():
+    out = S.build_draw(_long_trace(25), 3, _fake())
+    assert out["n_sentences"] == 25 and out["n_selected"] == len(out["indices"]) == 3
+    assert out["edit_fraction"] == pytest.approx(3 / 25)
+    assert out["delete_empties_trace"] is False
+
+
+def test_delete_that_selects_every_sentence_is_flagged():
+    out = S.build_draw("Only one. Two here.", 1, _fake())
+    assert out["n_selected"] == 1 and out["delete_empties_trace"] is False
+    out = S.build_draw("Just one sentence.", 1, _fake())
+    assert out["n_selected"] == out["n_sentences"] == 1
+    assert out["delete_empties_trace"] is True and out["delete"].strip() == ""
+    assert out["edit_fraction"] == 1.0

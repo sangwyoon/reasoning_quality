@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import random
+import re
 
 import measures
 import paraphrase
@@ -135,7 +136,9 @@ class Evaluator:
                 answer = self.generate(context)
                 result.update(predicted=answer, correct=measures.judge_correct(str(gold), answer, self.judge))
             except Exception as exc:
-                result.update(predicted=None, correct=None, generation_error=str(exc))
+                result.update(predicted=None, correct=None,
+                               generation_error=measures.describe_exception(exc),
+                               generation_error_kind=measures.error_kind(exc))
         return result
 
     def divergence(self, intact, perturbed):
@@ -197,9 +200,15 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
         correct_intact=intact['correct'], correct_qonly=direct['correct'],
         logp_gold_q=-direct['gold_nll'], logp_gold_intact=-intact['gold_nll'],
         log_trace_len=math.log(len(trace.split())), n_steps=len(paraphrase.step_spans(trace)))
-    last = evaluator.measure(item, remove_last_step(trace), generate=False)
-    output['necessity_without_last_step'] = direct['gold_nll'] - last['gold_nll']
-    output['last_step_measurement'] = last
+    # Removing the only step would leave an empty trace: undefined, not a measurement.
+    output['last_step_defined'] = output['n_steps'] > 1
+    if output['last_step_defined']:
+        last = evaluator.measure(item, remove_last_step(trace), generate=False)
+        output['necessity_without_last_step'] = direct['gold_nll'] - last['gold_nll']
+        output['last_step_measurement'] = last
+    else:
+        output['necessity_without_last_step'] = None
+        output['last_step_measurement'] = None
     output['structural'] = {}
     for name, change in [('dup', paraphrase.duplicate_one_step), ('sm', paraphrase.remove_one_step)]:
         changed, index = change(trace, stable_seed(seed, qid, name, 0))
@@ -218,29 +227,38 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
             'signed_effect': -output['robustness']-sum(penalties)/len(penalties)}
     if n_validation_edits and editor is None:
         raise ValueError('semantic validation requires an editor')
-    step_errors = {}
-    generation = [m.get('generation_error') for m in
-                  (direct, intact, *(p['measurement'] for p in probes))]
-    if any(generation):
-        step_errors['generation'] = next(e for e in generation if e)
+    step_errors, step_error_kinds = {}, {}
+
+    def record_step(step, message, kind):
+        step_errors[step] = message
+        step_error_kinds[step] = kind
+
+    generation = [m for m in (direct, intact, *(p['measurement'] for p in probes))
+                  if m.get('generation_error') is not None]
+    if generation:
+        record_step('generation', generation[0]['generation_error'],
+                    generation[0].get('generation_error_kind'))
     if n_validation_edits:
         try:
             output['validation_edits'] = _validation_edits(item, evaluator, intact, seed, editor,
                                                            n_validation_edits)
         except Exception as exc:
-            step_errors['validation_edits'] = str(exc)
+            record_step('validation_edits', measures.describe_exception(exc), measures.error_kind(exc))
         else:
-            failed = [row[c]['measurement'].get('generation_error') for row in output['validation_edits']
-                      for c in ('paraphrase', 'meaning_breaking', 'delete')]
-            if any(failed):
-                step_errors['validation_edits'] = next(e for e in failed if e)
+            failed = [m for row in output['validation_edits']
+                      for m in (row[c]['measurement'] for c in ('paraphrase', 'meaning_breaking', 'delete'))
+                      if m.get('generation_error') is not None]
+            if failed:
+                record_step('validation_edits', failed[0]['generation_error'],
+                            failed[0].get('generation_error_kind'))
     if audit is not None:
         try:
             output['leakage_audit'] = _leakage_audit(item, audit)
             output['leakage'] = output['leakage_audit']['leakage']
         except Exception as exc:
-            step_errors['leakage_audit'] = str(exc)
+            record_step('leakage_audit', measures.describe_exception(exc), measures.error_kind(exc))
     output['step_errors'] = step_errors
+    output['step_error_kinds'] = step_error_kinds
     return output
 
 
@@ -250,7 +268,8 @@ def _validation_edits(item, evaluator, intact, seed, editor, n_validation_edits)
     edits = []
     for draw in range(n_validation_edits):
         built = semantic_edits.build_draw(trace, stable_seed(seed, qid, 'semantic', 0), editor, draw)
-        row = {k: built[k] for k in ('seed', 'indices', 'n_sentences', 'sentence_pairs')}
+        row = {k: built[k] for k in ('seed', 'indices', 'n_sentences', 'n_selected', 'edit_fraction',
+                                    'delete_empties_trace', 'sentence_pairs')}
         for condition in ('paraphrase', 'meaning_breaking', 'delete'):
             measured = evaluator.measure(item, built[condition])
             row[condition] = {'trace': built[condition], 'measurement': measured,
@@ -261,10 +280,19 @@ def _validation_edits(item, evaluator, intact, seed, editor, n_validation_edits)
     return edits
 
 
+_JSON_FENCE = re.compile(r'\A\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n?[ \t]*```\s*\Z', re.DOTALL | re.IGNORECASE)
+
+
+def _strip_json_fence(text):
+    """Remove one optional ```json code fence around the auditor's reply."""
+    match = _JSON_FENCE.match(text) if isinstance(text, str) else None
+    return match.group(1) if match else text
+
+
 def _leakage_audit(item, audit):
     trace = item['reasoning']
     payload = json.dumps({'question': item['prompt'], 'trace': trace}, ensure_ascii=False)
-    verdict = json.loads(audit(LEAKAGE_INSTRUCTION + '\n\n' + payload))
+    verdict = json.loads(_strip_json_fence(audit(LEAKAGE_INSTRUCTION + '\n\n' + payload)))
     if not isinstance(verdict, dict) or type(verdict.get('leakage')) is not bool:
         raise ValueError('audit lacks boolean leakage verdict')
     evidence = verdict.get('evidence')
