@@ -12,19 +12,25 @@ CONTRASTS = ("own_minus_direct", "own_minus_empty", "own_minus_neutral", "empty_
 
 def records(family, scales, curvature, *, n_q=6, subtasks=("a", "b", "c"), benchmarks=("gpqa", "math_t"),
             seed=0, error_every=0):
-    """Synthetic runner records: contrast = curvature * (ln s - mean)^2 + noise."""
+    """Synthetic runner records: contrast = curvature * (ln s - mean)^2 + effects + noise.
+
+    The benchmark and subtask effects keep the mixed model's variance components away from zero;
+    on that boundary MixedLM convergence depends on the BLAS build.  They are additive and balanced
+    over scales, so the curvature is unaffected.
+    """
     rng = np.random.default_rng(seed)
     centre = np.mean(np.log(scales))
     out = []
     k = 0
     for scale in scales:
-        for benchmark in benchmarks:
-            for sub in subtasks:
+        for b, benchmark in enumerate(benchmarks):
+            for j, sub in enumerate(subtasks):
+                effect = .2 * b + .1 * j
                 for q in range(n_q):
                     k += 1
-                    base = curvature * (math.log(scale) - centre) ** 2
+                    base = curvature * (math.log(scale) - centre) ** 2 + effect
                     vals = {c: base + rng.normal(0, .02) for c in CONTRASTS[:3]}
-                    vals["empty_minus_direct"] = rng.normal(0, .02)
+                    vals["empty_minus_direct"] = effect + rng.normal(0, .02)
                     rec = {"question_id": f"{benchmark}_{sub}_{q}", "benchmark": benchmark,
                            "family": family, "scale_b": scale, "subtask": sub, "model": f"{family}-{scale}",
                            "error": None, "contrasts": vals}

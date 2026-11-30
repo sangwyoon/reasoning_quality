@@ -205,15 +205,16 @@ def test_evaluation_record_coverage():
 def _inference_frame():
     rng = np.random.default_rng(0)
     rows = []
-    for subtask in ("s1", "s2", "s3"):
+    # Non-zero subtask effects: at zero variance MixedLM convergence depends on the BLAS build.
+    for subtask, effect in (("s1", -0.2), ("s2", 0.0), ("s3", 0.2)):
         for scale in (1.0, 3.0, 9.0, 27.0):
             for q in range(12):
                 x = math.log(scale)
                 flag = True if q < 8 else (False if q < 10 else None)
                 bump = 0.0 if flag is True else 0.3 * x * x
                 rows.append(dict(family="f", benchmark="b", subtask=subtask, question_id=f"{subtask}{q}",
-                                 scale_b=scale, necessity=x - 0.2 * x * x + bump + rng.normal(0, .05),
-                                 robustness=-0.1 + rng.normal(0, .01), complete_coverage=flag))
+                                 scale_b=scale, necessity=x - 0.2 * x * x + bump + effect + rng.normal(0, .05),
+                                 robustness=-0.1 + 0.2 * effect + rng.normal(0, .01), complete_coverage=flag))
     return pd.DataFrame(rows)
 
 
