@@ -16,9 +16,9 @@ from paraphrase import (
     split_reasoning_into_steps,
     RuleBasedParaphraser,
     LLMParaphraser,
-    TokenMasker,
     select_steps_to_paraphrase,
 )
+import trace_masking
 from llm_client import create_client, make_model_tag, check_reasoning_support
 import measures
 
@@ -27,6 +27,7 @@ load_dotenv()
 PROVIDER = "openai"
 VOCAB_SIZE = None
 MAX_WORKERS = 128
+MASK_SPEC = None  # trace_masking.MaskSpec for --mode mask
 LABEL_MAP = {0: "A", 1: "B", 2: "C", 3: "D"}
 PARAPHRASE_MODEL = "gpt-4.1-nano"
 
@@ -143,8 +144,8 @@ def process_paraphrase(client, model, row, idx, output_path, subject,
 
     if paraphrase_mode == "mask":
         rng = random.Random(f"{seed}_{question_id}_mask_p0")
-        masker = TokenMasker(mask_ratio=mask_ratio, rng=rng)
-        paraphrased_reasoning, num_masked, num_total = masker.mask(original_reasoning)
+        paraphrased_reasoning, num_masked, num_total = trace_masking.require_spec(MASK_SPEC).mask(
+            original_reasoning, mask_ratio, rng)
         mask_info = {"trace": f"{num_masked}/{num_total} tokens masked"}
         selected_indices = list(range(len(steps)))
         transformations = mask_info
@@ -200,6 +201,7 @@ def process_paraphrase(client, model, row, idx, output_path, subject,
         "ground_truth": ground_truth,
         "paraphrase_mode": paraphrase_mode,
         "mask_ratio": mask_ratio if paraphrase_mode == "mask" else None,
+        **(trace_masking.require_spec(MASK_SPEC).record_fields() if paraphrase_mode == "mask" else {}),
         "num_paraphrase": num_paraphrase if paraphrase_mode != "mask" else None,
         "original_predicted": original_predicted,
         "original_correct_token_prob": original_correct_prob,
@@ -266,9 +268,11 @@ def run_paraphrase_experiment(model, num_paraphrase, seed=42,
         output_dir = Path("results") / f"exp3_paraphrase_n{num_paraphrase}_{mtag}"
     output_dir.mkdir(parents=True, exist_ok=True)
     if paraphrase_mode == "mask":
-        measures.check_mask_ratio(output_dir, mask_ratio)
+        measures.check_mask_ratio(output_dir, mask_ratio,
+                                  mask_config=trace_masking.require_spec(MASK_SPEC).config())
     measures.write_run_config(
-        output_dir, model=model, dataset="mmlu", phase=mode_label, seed=seed,
+        output_dir, model=model, dataset="mmlu", phase=mode_label,
+        **(trace_masking.require_spec(MASK_SPEC).config() if paraphrase_mode == "mask" else {}), seed=seed,
         mask_ratio=mask_ratio if paraphrase_mode == "mask" else None, n_probes=1,
         top_logprobs=measures.MC_TOP_LOGPROBS, num_paraphrase=num_paraphrase, vocab_size=VOCAB_SIZE)
 
@@ -386,6 +390,7 @@ def main():
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
     parser.add_argument("--vocab_size", type=int, default=None)
+    trace_masking.add_mask_arguments(parser)
     args = parser.parse_args()
     if args.mode != "mask":
         measures.reject_off_protocol(
@@ -399,6 +404,11 @@ def main():
     global VOCAB_SIZE
     VOCAB_SIZE = measures.resolve_vocab_size(args.model, args.vocab_size)
     check_reasoning_support(args.model, PROVIDER)
+
+    global MASK_SPEC
+    if args.mode == "mask":
+        MASK_SPEC = trace_masking.build_mask_spec(args.mask_unit, model=args.model, provider=PROVIDER,
+                                                  tokenizer_source=args.mask_tokenizer)
 
     run_paraphrase_experiment(
         model=args.model,

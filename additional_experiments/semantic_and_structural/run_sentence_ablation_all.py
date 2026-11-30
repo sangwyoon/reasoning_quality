@@ -18,8 +18,8 @@ from llm_client import create_client, make_model_tag, extract_think_block, think
 import controls
 import cot_records
 import measures
-from paraphrase import TokenMasker
 import semantic_edits
+import trace_masking
 
 load_dotenv()
 
@@ -32,8 +32,9 @@ DEFAULT_EDITOR_MODEL = "claude-opus-4-7"
 EDITOR_MAX_TOKENS = 4096
 JUDGE_MODEL = measures.DEFAULT_JUDGE_MODEL
 JUDGE = measures.openai_judge(JUDGE_MODEL)
-UNK = TokenMasker.UNK
+UNK = trace_masking.UNK
 MASK_RATIO = 0.1
+MASK_SPEC = None  # trace_masking.MaskSpec, set by configure()
 THINKING_MODEL = False
 TOP_LOGPROBS = 200
 VOCAB_SIZE = None
@@ -223,7 +224,7 @@ def make_editor(model):
 
 def _mask_tokens(reasoning, question_id, draw):
     rng = random.Random(f"{SEED}_{question_id}_{draw}_mask")
-    return TokenMasker(mask_ratio=MASK_RATIO, rng=rng).mask(reasoning)[0]
+    return trace_masking.require_spec(MASK_SPEC).mask(reasoning, MASK_RATIO, rng)[0]
 
 
 def make_variants(editor, reasoning, question_id, draw):
@@ -416,6 +417,7 @@ def _compute_item(client, editor, row, cot_rec, draw):
     compute = _mcq_metrics if row["mode"] == "mcq" else _open_metrics
     return {
         "question_id": qid,
+        **trace_masking.require_spec(MASK_SPEC).record_fields(),
         "ground_truth": ground_truth,
         "draw": draw,
         "n_sentences": built["n_sentences"],
@@ -448,10 +450,11 @@ def add_arguments(parser):
                         help="index of the random sentence selection (separate output per draw)")
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
+    trace_masking.add_mask_arguments(parser)
 
 
 def configure(args):
-    global MODEL, PROVIDER, MAX_WORKERS, TOP_LOGPROBS, THINKING_MODEL, VOCAB_SIZE
+    global MODEL, PROVIDER, MAX_WORKERS, TOP_LOGPROBS, THINKING_MODEL, VOCAB_SIZE, MASK_SPEC
     THINKING_MODEL = args.thinking_model
     measures.MC_TOP_LOGPROBS = TOP_LOGPROBS = args.top_logprobs
     if args.model:
@@ -461,6 +464,8 @@ def configure(args):
         MAX_WORKERS = args.workers
     VOCAB_SIZE = measures.resolve_vocab_size(MODEL, args.vocab_size)
     check_reasoning_support(MODEL, PROVIDER, THINKING_MODEL)
+    MASK_SPEC = trace_masking.build_mask_spec(args.mask_unit, model=MODEL, provider=PROVIDER,
+                                              tokenizer_source=args.mask_tokenizer)
 
 
 def load_cot_map(cot_path):
@@ -491,8 +496,11 @@ def run(client, dataset, args):
     out_dir = output_dir(dataset, model_tag, args.draw)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "abl_sent.jsonl"
+    mask_config = trace_masking.require_spec(MASK_SPEC).config()
+    measures.check_mask_ratio(out_dir, MASK_RATIO, 1, mask_config=mask_config)
     measures.write_run_config(
         out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset=dataset, phase="sentence_ablation", seed=SEED,
+        **mask_config,
         mask_ratio=MASK_RATIO, n_probes=1, draw=args.draw, sentence_rate=SENT_RATIO,
         editor_model=args.editor_model, editor_temperature=None, judge_model=JUDGE_MODEL,
         top_logprobs={"mcq": measures.MC_TOP_LOGPROBS, "open_ended": TOP_LOGPROBS},

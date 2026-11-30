@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+import measures
 from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 MIDDLE = 'middle'
@@ -72,6 +73,14 @@ def index_records(records):
         if qid in cells[key][roles]:
             raise ValueError(f'duplicate usable record for {key} {roles} question {qid}')
         cells[key][roles][qid] = record
+    usable = [r for by_roles in cells.values() for by_q in by_roles.values() for r in by_q.values()]
+    measures.require_single_mask_unit((measures.mask_unit_of(r) for r in usable), 'reader/generator records')
+    by_generator = defaultdict(set)
+    for r in usable:
+        by_generator[str(r['generator_model'])].add(r.get('mask_tokenizer'))
+    mixed = {g: sorted(map(str, t)) for g, t in by_generator.items() if len(t) > 1}
+    if mixed:
+        raise ValueError(f'readers of one generator were masked with different tokenizers: {mixed}')
     return cells, excluded
 
 

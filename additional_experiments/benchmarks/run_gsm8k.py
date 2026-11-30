@@ -14,7 +14,8 @@ from datasets import load_dataset
 
 from llm_client import create_client, make_model_tag, thinking_trace, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support, require_prefix_continuation, teacher_force_gold
 import measures
-from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+from paraphrase import remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+import trace_masking
 
 load_dotenv()
 
@@ -30,6 +31,7 @@ THINKING_MODEL = False
 VOCAB_SIZE = None
 SEED = 42
 MASK_RATIO = 0.1
+MASK_SPEC = None  # trace_masking.MaskSpec of the kl phase, set in main()
 
 COT_TEMPLATE = """Solve the following math problem step by step.
 
@@ -98,8 +100,7 @@ def teacher_force(client, messages, correct_answer):
 def apply_mask10(text, seed_str, probe_id=0):
     """Mask the reasoning trace: each token independently with probability MASK_RATIO."""
     rng = random.Random(f"{seed_str}_p{probe_id}")
-    masker = TokenMasker(mask_ratio=MASK_RATIO, rng=rng)
-    masked, _, _ = masker.mask(text)
+    masked, _, _ = trace_masking.require_spec(MASK_SPEC).mask(text, MASK_RATIO, rng)
     return masked
 
 
@@ -409,6 +410,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         return write_error_record(output_path, question_id, correct_answer, e, KL_METRIC_KEYS)
 
     record = {
+        **trace_masking.require_spec(MASK_SPEC).record_fields(),
         "question_id": question_id, "ground_truth": correct_answer,
         "is_cot_correct": cot_rec.get("is_correct", False),
         "kl_oh_cot": kl_c, "kl_oh_cot_m": kl_cm, "js_cot_cotm": js_c,
@@ -434,6 +436,7 @@ def main():
     parser.add_argument("--provider", type=str, choices=["openai", "litellm", "vllm"], default="vllm")
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--phase", choices=["cot", "direct", "kldiv", "kl", "all"], default="all")
+    trace_masking.add_mask_arguments(parser)
     parser.add_argument("--top_logprobs", type=int, default=200)
     parser.add_argument("--vocab_size", type=int, default=None)
     measures.add_judge_argument(parser)
@@ -478,6 +481,11 @@ def main():
 
     # Phase 1: CoT
     failed = []
+
+    global MASK_SPEC
+    if args.phase in ("kl", "all"):  # fail before any request when the tokenizer is unavailable
+        MASK_SPEC = trace_masking.build_mask_spec(args.mask_unit, model=MODEL, provider=PROVIDER,
+                                                  tokenizer_source=args.mask_tokenizer)
 
     if args.phase in ("cot", "all"):
         cot_dir = Path("results") / f"exp1_cot_gsm8k_{model_tag}"
@@ -557,9 +565,9 @@ def main():
         kl_dir = Path("results") / f"kl_mask10_gsm8k_{model_tag}"
         kl_dir.mkdir(parents=True, exist_ok=True)
         kl_path = kl_dir / "kl_mask10.jsonl"
-        measures.check_mask_ratio(kl_path.parent, MASK_RATIO)
+        measures.check_mask_ratio(kl_path.parent, MASK_RATIO, mask_config=MASK_SPEC.config())
         measures.write_run_config(
-            kl_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="gsm8k", phase="kl", seed=SEED,
+            kl_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="gsm8k", phase="kl", **MASK_SPEC.config(), seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=1, top_logprobs=TOP_LOGPROBS, vocab_size=VOCAB_SIZE,
         judge_model=args.judge_model, teacher_forcing=measures.TEACHER_FORCING)
         completed = load_completed_ids(kl_path)

@@ -116,7 +116,8 @@ MEASUREMENT_POLICY = {
     "necessity_domain": "strictly positive reference probability in both contexts",
     "choice_aliases": "strip surrounding whitespace and trailing periods; sum observed aliases",
     "unobserved_choice_aliases": "one residual vocabulary entry per absent label",
-    "masking_unit": "maximal non-whitespace run (not native tokenizer tokens)",
+    "masking_unit": ("mask_unit in run_config.json: 'token' = model-tokenizer token (default), "
+                     "'word' = maximal non-whitespace run (records without mask_unit)"),
     "masking_selection": "independent Bernoulli per unit; no forced minimum",
     "masking_symbol": "<redacted_UNK>",
 }
@@ -719,6 +720,33 @@ _RESUME_KEYS = ("top_logprobs", "vocab_size", "dataset_revision", "judge_model",
                 "editor_model", "seed", "sentence_rate") + _REQUIRED_RESUME_KEYS
 
 
+# Masking unit of results written before the unit was recorded: whitespace words.
+LEGACY_MASK_UNIT = "word"
+
+
+def mask_unit_of(record_or_config: Any) -> str:
+    """Masking unit of a record or run configuration; absent means the legacy word unit."""
+    if not isinstance(record_or_config, dict):
+        return LEGACY_MASK_UNIT
+    return record_or_config.get("mask_unit") or LEGACY_MASK_UNIT
+
+
+def mask_tokenizer_key(identity: Any) -> Any:
+    """What identifies a masking tokenizer: (kind, sha256) of an identity dict, else the value."""
+    if isinstance(identity, dict):
+        return identity.get("kind"), identity.get("sha256")
+    return identity
+
+
+def require_single_mask_unit(units: Any, where: str) -> Optional[str]:
+    """The one masking unit of ``units`` (None when empty); ValueError when they mix."""
+    found = sorted(set(units))
+    if len(found) > 1:
+        raise ValueError(f"{where} mixes masking units {found}; word- and token-masked results "
+                         "are not comparable, analyse them separately")
+    return found[0] if found else None
+
+
 def check_resume_config(directory: Any, **expected: Any) -> None:
     """ValueError if ``directory`` holds results whose recorded settings differ from ``expected``.
 
@@ -734,6 +762,18 @@ def check_resume_config(directory: Any, **expected: Any) -> None:
         return
     recorded = json.loads(config.read_text())
     for key, value in expected.items():
+        if key == "mask_unit" and value is not None:
+            if mask_unit_of(recorded) != value:
+                raise ValueError(
+                    f"{directory} holds results masked in {mask_unit_of(recorded)} units, not "
+                    f"{value}; move or delete them before running with another --mask_unit")
+            continue
+        if key == "mask_tokenizer" and value is not None:
+            if mask_tokenizer_key(recorded.get(key)) != mask_tokenizer_key(value):
+                raise ValueError(
+                    f"{directory} holds results masked with tokenizer {recorded.get(key)}, not "
+                    f"{value}; move or delete them before masking with another tokenizer")
+            continue
         # An unpinned run (revision None) must not resume pinned results, so None is compared for it.
         if (value is None and key != "dataset_revision") or (
                 key in _RESUME_KEYS and key not in _REQUIRED_RESUME_KEYS and key not in recorded):
@@ -745,14 +785,19 @@ def check_resume_config(directory: Any, **expected: Any) -> None:
 
 
 def check_mask_ratio(directory: Any, mask_ratio: float, n_probes: Optional[int] = None,
-                     top_logprobs: Optional[int] = None, vocab_size: Optional[int] = None) -> None:
+                     top_logprobs: Optional[int] = None, vocab_size: Optional[int] = None,
+                     mask_config: Optional[dict] = None) -> None:
     """Refuse to resume into results written with another ``mask_ratio`` (or, when given,
-    another ``n_probes``, ``top_logprobs`` or ``vocab_size``).
+    another ``n_probes``, ``top_logprobs`` or ``vocab_size``, or another masking unit or
+    tokenizer from ``mask_config`` = ``MaskSpec.config()``; results without a recorded unit
+    are word-masked).
 
     Call before ``write_run_config``, which applies the same check to every phase.
     """
+    mask = dict(mask_config or {})
     check_resume_config(directory, mask_ratio=mask_ratio, n_probes=n_probes,
-                        top_logprobs=top_logprobs, vocab_size=vocab_size)
+                        top_logprobs=top_logprobs, vocab_size=vocab_size,
+                        mask_unit=mask.get("mask_unit"), mask_tokenizer=mask.get("mask_tokenizer"))
 
 
 def probe_keys(name: str, n_probes: int) -> list[str]:

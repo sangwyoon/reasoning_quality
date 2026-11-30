@@ -4,5 +4,7 @@ requests
 tqdm
 datasets
 tiktoken
+# model-tokenizer offsets for --mask_unit token with --provider vllm (trace_masking.py)
+tokenizers
 anthropic
 # Optional extra (provider "litellm" in llm_client.create_client): pip install litellm

@@ -15,8 +15,10 @@ For one item (``paper_protocol`` schema; ``model`` is the generator) the reader 
 Necessity is direct gold NLL minus intact gold NLL and robustness is minus the mean JS
 divergence between the intact and masked answer distributions, both computed with
 ``paper_protocol.Evaluator`` (the same scoring as ``run_paper_evaluation``). The masking seed is a
-hash of (seed, benchmark, question_id, trace SHA-256, draw); the reader is not an input, so all
-readers of one trace receive byte-identical masked traces.
+hash of (seed, benchmark, question_id, trace SHA-256, draw) and the masking units are the
+GENERATOR's tokenizer tokens (``mask_spec``, built from the generator checkpoint; whitespace words
+with ``--mask-unit word``); the reader is not an input, so all readers of one trace receive
+byte-identical masked traces.
 
 Only scores are measured here: final-answer generation and judging are not run
 (``generate=False``); for multiple choice the predicted label is the argmax of the distribution.
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import measures
-import paraphrase
+import trace_masking
 from paper_protocol import Evaluator
 
 ROLES = ('small', 'middle', 'large')
@@ -125,8 +127,12 @@ def mask_seed(seed: int, benchmark: str, question_id: str, trace: str, draw: int
 
 
 def measure_reader_item(item: Mapping[str, Any], evaluator: Evaluator, *, seed: int,
-                        n_probes: int, mask_ratio: float) -> dict:
-    """Direct, intact and masked-trace measurements of ``evaluator``'s model on ``item``'s trace."""
+                        n_probes: int, mask_ratio: float,
+                        mask_spec: trace_masking.MaskSpec | None = None) -> dict:
+    """Direct, intact and masked-trace measurements of ``evaluator``'s model on ``item``'s trace.
+
+    ``mask_spec`` must be built from the generator's tokenizer, never the reader's."""
+    mask_spec = trace_masking.require_spec(mask_spec)
     if n_probes < 1:
         raise ValueError('n_probes >= 1 required')
     trace = item['reasoning']
@@ -137,7 +143,7 @@ def measure_reader_item(item: Mapping[str, Any], evaluator: Evaluator, *, seed: 
     probes = []
     for draw in range(n_probes):
         probe_seed = mask_seed(seed, item['benchmark'], item['question_id'], trace, draw)
-        masked, selected, total = paraphrase.TokenMasker(mask_ratio, random.Random(probe_seed)).mask(trace)
+        masked, selected, total = mask_spec.mask(trace, mask_ratio, random.Random(probe_seed))
         value = evaluator.measure(item, masked, generate=False, require_positive_gold=False)
         probes.append({'seed': probe_seed, 'n_selected': selected, 'n_units': total, 'trace': masked,
                        'measurement': value, 'js': evaluator.divergence(intact, value)})
@@ -147,7 +153,7 @@ def measure_reader_item(item: Mapping[str, Any], evaluator: Evaluator, *, seed: 
         'trace_sha256': measures.prompt_sha256(trace),
         'prompt_sha256': measures.prompt_sha256(item['prompt']),
         'probe_trace_sha256': [measures.prompt_sha256(p['trace']) for p in probes],
-        'mask_ratio': mask_ratio, 'vocab_size': evaluator.vocab_size,
+        'mask_ratio': mask_ratio, **mask_spec.record_fields(), 'vocab_size': evaluator.vocab_size,
         'direct': direct, 'intact': intact, 'probes': probes,
         'n_zero_mask_probes': sum(p['n_selected'] == 0 for p in probes),
         'necessity': direct['gold_nll'] - intact['gold_nll'],

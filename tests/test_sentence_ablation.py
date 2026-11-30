@@ -1,6 +1,7 @@
 """Sentence ablation runners use the semantic_edits protocol (fake clients, no network)."""
 import importlib
 import json
+import re
 import sys
 
 import pytest
@@ -57,8 +58,8 @@ def test_variants_edit_the_same_sentences_selected_by_semantic_edits(tmp_path):
     assert variants["neg"] == TRACE.replace(core, "NOT " + core)
     assert variants["del"] == "".join(s for k, s in enumerate(segments) if k != i)
     assert variants["mask"] == R._mask_tokens(TRACE, "gpqa_0", 0)
-    assert all(m in (o, R.UNK) for o, m in zip(TRACE.split(), variants["mask"].split()))
-    assert len(variants["mask"].split()) == len(TRACE.split())
+    # default --mask_unit token (test tokenizer: <=4-character pieces): whitespace kept exactly
+    assert re.findall(r"\s+", variants["mask"]) == re.findall(r"\s+", TRACE)
 
 
 def test_draws_are_separate_random_selections():

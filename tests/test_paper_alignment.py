@@ -71,6 +71,8 @@ def test_mask_mode_only_replaces_tokens(monkeypatch, tmp_path):
             raise AssertionError("mask mode must not paraphrase any step")
     monkeypatch.setattr(R, "paraphraser", NoParaphrase())
     monkeypatch.setattr(R, "VOCAB_SIZE", 1000)
+    import trace_masking
+    monkeypatch.setattr(R, "MASK_SPEC", trace_masking.MaskSpec("word"))  # --mask_unit word
     trace = "Step 1: alpha  beta.\n\nStep 2: gamma delta.\n\nStep 3: eps."
     prompts = []
 

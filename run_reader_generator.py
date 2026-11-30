@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 
 import measures
+import trace_masking
 from llm_client import check_reasoning_support, create_client, reasoning_protocol
 from paper_protocol import Evaluator
 from reader_generator import BENCHMARKS, load_roles, measure_reader_item, roles_sha256
@@ -33,8 +34,11 @@ MASK_RATIOS = (.05, .1, .2, .3)
 
 
 def _stored_settings(args) -> dict:
-    return {k: (Path(v).name if k in ('items', 'out', 'roles') else v) for k, v in vars(args).items()
-            if k != 'max_final_rejection_rate'}
+    settings = {k: (Path(v).name if k in ('items', 'out', 'roles') else v) for k, v in vars(args).items()
+                if k != 'max_final_rejection_rate'}
+    # --mask-tokenizer is stored as its source; 'mask_tokenizer' holds the loaded tokenizer's identity
+    settings['mask_tokenizer_source'] = trace_masking.stored_tokenizer_argument(settings.pop('mask_tokenizer', None))
+    return settings
 
 
 def _load_items(path: str, parser) -> list[dict]:
@@ -84,6 +88,7 @@ def main(argv=None):
     p.add_argument('--seed', required=True, type=int)
     p.add_argument('--n-probes', required=True, type=int)
     p.add_argument('--mask-ratio', type=float, default=0.1, choices=MASK_RATIOS)
+    trace_masking.add_mask_arguments(p)
     p.add_argument('--out', required=True)
     measures.add_final_rejection_argument(p)
     a = p.parse_args(argv)
@@ -98,8 +103,19 @@ def main(argv=None):
     pair = _validate(items, roles, a.reader_model, p)
     manifest_sha256 = hashlib.sha256(json.dumps(items, sort_keys=True, ensure_ascii=False,
         allow_nan=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+    # Every reader of a generator masks with the GENERATOR's tokenizer, so all readers get
+    # byte-identical masked traces. The server holds the reader; its /tokenize confirms the
+    # tokenizer only when the reader is the generator.
+    generator = pair['generator_model']
+    try:
+        mask_spec = trace_masking.build_mask_spec(
+            a.mask_unit, model=generator, provider='vllm', tokenizer_source=a.mask_tokenizer,
+            server_check=generator == a.reader_model)
+    except (trace_masking.MaskTokenizerError, ValueError) as exc:
+        p.error(f'masking tokenizer of generator {generator!r}: {exc}')
     settings = dict(_stored_settings(a), manifest_sha256=manifest_sha256,
-                    roles_sha256=roles_sha256(a.roles), **pair)
+                    roles_sha256=roles_sha256(a.roles), **pair,
+                    mask_tokenizer=mask_spec.config()['mask_tokenizer'])
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     config_dir = out.parent / (out.name + '.provenance')
@@ -126,7 +142,7 @@ def main(argv=None):
     else:
         config_path = measures.write_run_config(config_dir, **settings, top_logprobs=200,
             reasoning_protocol=reasoning_protocol(a.reader_model), answer_thinking=False,
-            masking_unit='whitespace', mask_seed='sha256(seed, benchmark, question_id, trace_sha256, draw)',
+            mask_seed='sha256(seed, benchmark, question_id, trace_sha256, draw)',
             final_answer_generation=False).relative_to(out.parent)
     measures.track_output(out)
     with out.open('a') as sink:
@@ -138,7 +154,7 @@ def main(argv=None):
                     'subtask': item['subtask'], **pair}
             try:
                 result = measure_reader_item(item, evaluator, seed=a.seed, n_probes=a.n_probes,
-                                             mask_ratio=a.mask_ratio)
+                                             mask_ratio=a.mask_ratio, mask_spec=mask_spec)
                 result = {**base, **result, 'error': None, 'error_kind': None}
             except Exception as exc:
                 result = {**base, 'error': measures.describe_exception(exc),

@@ -54,6 +54,12 @@ def results(tmp_path_factory):
     vocab_patch = pytest.MonkeyPatch()
     vocab_patch.setattr(M, 'VOCAB_SIZE', 1000)
     vocab_patch.setattr(A, 'VOCAB_SIZE', 1000)
+    # main() builds the masking spec; the fixture calls process_kl / process_item directly
+    import trace_masking
+    from conftest import fake_trace_tokenizer
+    spec = trace_masking.MaskSpec("token", fake_trace_tokenizer())
+    vocab_patch.setattr(M, 'MASK_SPEC', spec)
+    vocab_patch.setattr(A, 'MASK_SPEC', spec)
 
     root = tmp_path_factory.mktemp("assemble")
     rows = [{"subject": f"s{i % 4}", "question": f"question {i}", "choices": list("abcd"),

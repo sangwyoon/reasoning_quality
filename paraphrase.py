@@ -1,6 +1,8 @@
 """Core logic for paraphrase experiments: reasoning splitting, rule-based/LLM paraphrase,
-step selection, and Bernoulli(lambda) token masking (each whitespace-delimited trace token
-is independently replaced by "<redacted_UNK>" with probability lambda)."""
+step selection, and the word-unit Bernoulli(lambda) masker (each whitespace-delimited word is
+independently replaced by "<redacted_UNK>" with probability lambda; ``--mask_unit word``).
+Masking in model-tokenizer tokens, the default, is in ``trace_masking``; runners mask through
+``trace_masking.MaskSpec`` and never construct ``TokenMasker`` directly."""
 
 import re
 import random
@@ -288,9 +290,9 @@ class LLMParaphraser:
 # ---------------------------------------------------------------------------
 
 class TokenMasker:
-    """Independent per-token masking of a reasoning trace.
+    """Independent per-word masking of a reasoning trace (``--mask_unit word``).
 
-    A token is a maximal run of non-whitespace characters. Each token is
+    A unit is a maximal run of non-whitespace characters. Each token is
     selected independently with probability ``mask_ratio`` (lambda); the number
     of selected tokens is therefore random (Binomial(n, lambda)) and may be 0.
     A selected token is replaced by the literal string ``<redacted_UNK>``.

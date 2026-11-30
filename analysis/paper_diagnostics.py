@@ -69,7 +69,20 @@ def valid_records(records):
         if not all(math.isfinite(record[k]) for k in ('necessity', 'robustness')):
             raise ValueError(f'nonfinite metric: {identity}')
         valid.append(record)
+    check_mask_units(valid)
     return valid, failures
+
+
+def check_mask_units(records):
+    """ValueError when records mix masking units (absent = word), or one model's records mix
+    masking tokenizers."""
+    measures.require_single_mask_unit((measures.mask_unit_of(r) for r in records), 'evaluation records')
+    tokenizers = {}
+    for record in records:
+        tokenizers.setdefault(str(record.get('model')), set()).add(record.get('mask_tokenizer'))
+    mixed = {model: sorted(map(str, found)) for model, found in tokenizers.items() if len(found) > 1}
+    if mixed:
+        raise ValueError(f'records of one model were masked with different tokenizers: {mixed}')
 
 
 def _groups(rows):

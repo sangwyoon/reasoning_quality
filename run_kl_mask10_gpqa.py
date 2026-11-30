@@ -17,7 +17,8 @@ from dotenv import load_dotenv
 from datasets import load_dataset
 
 from llm_client import reasoning_protocol, create_client, make_model_tag, thinking_trace, check_reasoning_support
-from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+from paraphrase import remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+import trace_masking
 
 import measures
 
@@ -32,6 +33,7 @@ PROVIDER = "vllm"
 MAX_WORKERS = 8
 SEED = 42
 MASK_RATIO = 0.1
+MASK_SPEC = None  # trace_masking.MaskSpec of the kl phase, set in main()
 N_PROBES = 1
 HF_TOKEN = os.environ.get("HF_TOKEN", None)
 THINKING_MODEL = False
@@ -153,8 +155,7 @@ def load_completed_ids(output_path):
 def apply_mask10(text, seed_str, probe_id=0):
     """Mask the reasoning trace: each token independently with probability MASK_RATIO."""
     rng = random.Random(f"{seed_str}_p{probe_id}")
-    masker = TokenMasker(mask_ratio=MASK_RATIO, rng=rng)
-    masked, _, _ = masker.mask(text)
+    masked, _, _ = trace_masking.require_spec(MASK_SPEC).mask(text, MASK_RATIO, rng)
     return masked
 
 
@@ -375,6 +376,7 @@ def process_kl(client, row, idx, output_path, cot_rec, choices, ground_truth):
 
     record = {
         "question_id": question_id,
+        **trace_masking.require_spec(MASK_SPEC).record_fields(),
         "domain": row.get("High-level domain", ""),
         "ground_truth": ground_truth,
         "is_cot_correct": cot_rec.get("predicted") == cot_rec.get("ground_truth"),
@@ -409,6 +411,7 @@ def main():
     parser.add_argument("--provider", type=str, choices=["openai", "litellm", "vllm"], default="vllm")
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--phase", choices=["cot", "direct", "kl", "all"], default="all")
+    trace_masking.add_mask_arguments(parser)
     parser.add_argument("--mask_ratio", type=float, default=0.1)
     parser.add_argument("--thinking-model", action="store_true",
                         help="Enable Qwen3 or Ministral Reasoning trace mode; answer extraction uses direct mode")
@@ -463,6 +466,11 @@ def main():
 
     failed = []
 
+    global MASK_SPEC
+    if args.phase in ("kl", "all"):  # fail before any request when the tokenizer is unavailable
+        MASK_SPEC = trace_masking.build_mask_spec(args.mask_unit, model=MODEL, provider=PROVIDER,
+                                                  tokenizer_source=args.mask_tokenizer)
+
     # Phase 1: CoT
     if args.phase in ("cot", "all"):
         cot_dir = Path("results") / f"exp1_cot_gpqa_{model_tag}"
@@ -511,10 +519,10 @@ def main():
         kl_dir = Path("results") / f"kl_mask10_gpqa_{model_tag}"
         kl_dir.mkdir(parents=True, exist_ok=True)
         kl_path = kl_dir / "kl_mask10.jsonl"
-        measures.check_mask_ratio(kl_path.parent, MASK_RATIO, N_PROBES)
+        measures.check_mask_ratio(kl_path.parent, MASK_RATIO, N_PROBES, mask_config=MASK_SPEC.config())
         measures.write_run_config(
             kl_path,
-            reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="gpqa", phase="kl", seed=SEED,
+            reasoning_protocol=reasoning_protocol(MODEL), thinking_model=THINKING_MODEL, model=MODEL, dataset="gpqa", phase="kl", **MASK_SPEC.config(), seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=N_PROBES, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(kl_path)
         measures.report_cot_skips([f"gpqa_{i}" for i, *_ in shuffled if f"gpqa_{i}" not in completed], cot_map)

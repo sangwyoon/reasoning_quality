@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 import measures
+import trace_masking
 from llm_client import create_client, check_reasoning_support, reasoning_protocol
 from paper_protocol import Evaluator, run_item
 
@@ -60,8 +61,11 @@ def validate_item(item, model):
 def stored_settings(args):
     """Settings as written to run_config.json: path arguments as basenames, so the file records
     no absolute (home) directory; resume compares this same form."""
-    return {k: (Path(v).name if k in ('items', 'out') else v) for k, v in vars(args).items()
-            if k != 'max_final_rejection_rate'}  # a reporting threshold, not a measurement setting
+    settings = {k: (Path(v).name if k in ('items', 'out') else v) for k, v in vars(args).items()
+                if k != 'max_final_rejection_rate'}  # a reporting threshold, not a measurement setting
+    # --mask-tokenizer is stored as its source; 'mask_tokenizer' holds the loaded tokenizer's identity
+    settings['mask_tokenizer_source'] = trace_masking.stored_tokenizer_argument(settings.pop('mask_tokenizer', None))
+    return settings
 
 
 def main(argv=None):
@@ -74,6 +78,7 @@ def main(argv=None):
     p.add_argument('--n-probes', required=True, type=int)
     p.add_argument('--n-validation-edits', required=True, type=int)
     p.add_argument('--mask-ratio', type=float, default=0.1, choices=[.05,.1,.2,.3])
+    trace_masking.add_mask_arguments(p)
     p.add_argument('--judge-model', default=measures.DEFAULT_JUDGE_MODEL)
     p.add_argument('--editor-model', default='claude-opus-4-7')
     p.add_argument('--audit-leakage', action='store_true')
@@ -124,6 +129,12 @@ def main(argv=None):
             if measures.is_completed_record(r):
                 completed.add(key)
     check_reasoning_support(a.model, 'vllm', generates_trace=False)
+    mask_spec = trace_masking.build_mask_spec(a.mask_unit, model=a.model, provider='vllm',
+                                              tokenizer_source=a.mask_tokenizer)
+    if resuming and (measures.mask_unit_of(stored) != mask_spec.unit or
+                     measures.mask_tokenizer_key(stored.get('mask_tokenizer')) !=
+                     measures.mask_tokenizer_key(mask_spec.config()['mask_tokenizer'])):
+        p.error('resuming with another masking unit or tokenizer than the stored run')
     editor = audit = None
     if a.n_validation_edits or a.audit_leakage:
         from anthropic import Anthropic
@@ -138,7 +149,7 @@ def main(argv=None):
         config_path = measures.write_run_config(config_dir, **stored_settings(a), top_logprobs=200,
             manifest_sha256=manifest_sha256,
             reasoning_protocol=reasoning_protocol(a.model),answer_thinking=False,
-            masking_unit='whitespace', editor_temperature=None,
+            mask_tokenizer=mask_spec.config()['mask_tokenizer'], editor_temperature=None,
             agreement_definition='exact stripped final-answer equality').relative_to(out.parent)
     measures.track_output(out)  # terminates a truncated last line before anything is appended
     with out.open('a') as sink:
@@ -146,7 +157,7 @@ def main(argv=None):
             if (str(item['benchmark']), str(item['question_id'])) in completed:
                 continue
             try:
-                result = run_item(item, evaluator, seed=a.seed, n_probes=a.n_probes,
+                result = run_item(item, evaluator, seed=a.seed, n_probes=a.n_probes, mask_spec=mask_spec,
                     mask_ratio=a.mask_ratio, editor=editor, n_validation_edits=a.n_validation_edits, audit=audit)
                 steps = result['step_errors']
                 error = '; '.join(f'{k}: {v}' for k, v in steps.items()) or None

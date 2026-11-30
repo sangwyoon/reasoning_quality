@@ -50,8 +50,13 @@ For each item the reader is scored with `paper_protocol.Evaluator`:
 
 * direct baseline: the reader's own answer distribution for `direct_prompt` (no trace);
 * intact: the generator's trace as the assistant turn, followed by `followup`;
-* `--n-probes` masked copies of the trace (`paraphrase.TokenMasker`, per-token probability
-  `--mask-ratio`).
+* `--n-probes` masked copies of the trace (`trace_masking`, per-token probability
+  `--mask-ratio`). The units are the GENERATOR's tokenizer tokens (`--mask-unit token`, default),
+  loaded from the generator checkpoint id or `--mask-tokenizer`, never the reader's, so every
+  reader of a trace receives the identical masked trace; `--mask-unit word` uses whitespace words.
+  The served model is the reader, so `/tokenize` confirms the tokenizer only when the reader is
+  the generator. Records and `run_config.json` hold `mask_unit` and `mask_tokenizer`; the analysis
+  refuses records that mix units, or tokenizers for one generator.
 
 `necessity = direct gold NLL - intact gold NLL`, `robustness = -mean JS(intact, masked)`, as in
 `run_paper_evaluation.py`. The masking seed is

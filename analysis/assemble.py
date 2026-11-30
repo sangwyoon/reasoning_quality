@@ -99,6 +99,32 @@ NO_RECORD_KIND = "no_record"
 SKIPPED_LINES: Counter = Counter()
 # Records whose only failure is the judge, used for their scores, "folder" -> count; same lifetime.
 JUDGE_FAILED_USED: Counter = Counter()
+# Masking unit of every masked-trace folder read ("folder" -> "token" | "word"); same lifetime.
+# Folders written before the unit was recorded are word-masked. One assembly takes one unit.
+MASK_UNITS: dict = {}
+MASKED_FOLDER_PREFIXES = ("kl_mask10_", "abl_sent_")
+
+
+def note_mask_unit(directory: Path, records) -> None:
+    """Record the masking unit of a masked-trace folder; its records and run_config must agree."""
+    if not directory.name.startswith(MASKED_FOLDER_PREFIXES):
+        return
+    config_path = directory / "run_config.json"
+    units = {measures.mask_unit_of(record) for record in records}
+    if config_path.exists():
+        units.add(measures.mask_unit_of(json.loads(config_path.read_text())))
+    try:
+        MASK_UNITS[directory.name] = measures.require_single_mask_unit(units, str(directory))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def assembled_mask_unit():
+    """The one masking unit of the folders read since ``build_tables`` started."""
+    try:
+        return measures.require_single_mask_unit(MASK_UNITS.values(), "the assembled results")
+    except ValueError as exc:
+        raise SystemExit(f"{exc} ({dict(sorted(MASK_UNITS.items()))})") from exc
 
 
 def read_records(directory: Path, use_judge_failed: bool = False) -> tuple[dict, dict]:
@@ -131,6 +157,7 @@ def read_records(directory: Path, use_judge_failed: bool = False) -> tuple[dict,
                 failed[record["question_id"]] = record.get("error_kind") or UNKNOWN_ERROR_KIND
                 if use_judge_failed and measures.is_judge_only_error(record):
                     unjudged[record["question_id"]] = record
+    note_mask_unit(directory, good.values())
     used = {q: record for q, record in unjudged.items() if q not in good}
     if used:
         JUDGE_FAILED_USED[directory.name] = len(used)
@@ -502,6 +529,7 @@ def build_tables(args, failures=None) -> dict:
     fields = check_arguments(args)
     SKIPPED_LINES.clear()
     JUDGE_FAILED_USED.clear()
+    MASK_UNITS.clear()
     results, models = Path(args.results), load_models(args.models)
     tables = {}
     if "retained_mass" in args.tables:
@@ -530,6 +558,7 @@ def build_tables(args, failures=None) -> dict:
         long = add_subtasks(frame, results, fields).reindex(
             columns=list(table4.REQUIRED) + ["complete_coverage"])
         tables.update({t: long for t in scale})
+    assembled_mask_unit()
     return tables
 
 
@@ -580,6 +609,7 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     refuse_stale_outputs(Path(args.out))
     failures = {}
+    MASK_UNITS.clear()
     tables = build_tables(args, failures)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -588,6 +618,8 @@ def main(argv=None) -> int:
          "error_only_items_by_error_kind": failure_report(failures),
          "skipped_lines": dict(sorted(SKIPPED_LINES.items())),
          "judge_failed_records_used": dict(sorted(JUDGE_FAILED_USED.items())),
+         "mask_unit": assembled_mask_unit(),
+         "mask_units_by_folder": dict(sorted(MASK_UNITS.items())),
          "note": "items with only error records, by the error_kind of their last error record "
                  f"({' / '.join(sorted(measures.FINAL_ERROR_KINDS))} are permanent rejections; "
                  "other kinds are transient failures; records without error_kind count as unknown); "

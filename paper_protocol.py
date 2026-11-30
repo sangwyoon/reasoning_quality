@@ -8,8 +8,9 @@ Sign conventions. The structural ``signed_effect`` is JS(CoT) - JS(variant), as 
 ("signed completeness effect JS(CoT)-JS(SM)", "redundancy effect JS(CoT)-JS(Dup)"): JS(CoT) is the
 mean masked-trace divergence of the intact trace (``-robustness``) and JS(variant) the mean masked
 divergence of the step-removed (SM) or step-duplicated (Dup) trace from that variant unmasked.
-Masking selects each trace token independently with probability lambda (per-token Bernoulli), so a
-probe may select zero tokens; ``n_zero_mask_probes`` counts those intact-trace probes (JS 0, agreement 1
+Masking selects each trace token independently with probability lambda (per-token Bernoulli; the
+unit is ``mask_spec.unit``: model-tokenizer tokens by default, whitespace words with
+``--mask-unit word``, see ``trace_masking``), so a probe may select zero tokens; ``n_zero_mask_probes`` counts those intact-trace probes (JS 0, agreement 1
 by construction; they are not resampled) and ``n_zero_mask_structural_probes`` the same for the Dup/SM
 probes (each structural entry stores ``n_selected`` per probe).
 """
@@ -23,6 +24,7 @@ import re
 
 import measures
 import paraphrase
+import trace_masking
 from llm_client import TOKEN_ID_PREFIX, teacher_force_gold
 
 
@@ -166,10 +168,14 @@ def _agreement(intact, probes):
     return measures.probe_agreement(intact['predicted'], labels)
 
 
-def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
+def run_item(item, evaluator, *, seed, n_probes, mask_spec=None, mask_ratio=0.1,
              editor=None, n_validation_edits=0, audit=None):
     """Measure one item; failures of generation, validation edits or the leakage audit
-    are stored under ``step_errors`` and the measurements that succeeded are kept."""
+    are stored under ``step_errors`` and the measurements that succeeded are kept.
+
+    ``mask_spec`` (``trace_masking.MaskSpec``) defines the masking unit of every probe,
+    including the probes of the step-removed and step-duplicated traces."""
+    mask_spec = trace_masking.require_spec(mask_spec)
     if n_probes < 1 or n_validation_edits < 0:
         raise ValueError('n_probes >= 1 and n_validation_edits >= 0 required')
     if not item['reasoning'].strip():
@@ -180,7 +186,7 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
     probes = []
     for draw in range(n_probes):
         probe_seed = stable_seed(seed, qid, 'mask', draw)
-        masked, selected, total = paraphrase.TokenMasker(mask_ratio, random.Random(probe_seed)).mask(trace)
+        masked, selected, total = mask_spec.mask(trace, mask_ratio, random.Random(probe_seed))
         value = evaluator.measure(item, masked, require_positive_gold=False)
         probes.append({'seed': probe_seed, 'n_selected': selected, 'n_units': total,
                        'trace': masked, 'measurement': value, 'js': evaluator.divergence(intact, value)})
@@ -189,6 +195,7 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
     if 'trace_source' in item:
         output['trace_source'] = item['trace_source']
     output.update(ground_truth=item['ground_truth'], original_trace=trace, mask_ratio=mask_ratio,
+        **mask_spec.record_fields(),
         prompt_sha256=measures.prompt_sha256(item['prompt']),
         trace_sha256=measures.prompt_sha256(trace), vocab_size=evaluator.vocab_size,
         direct=direct, intact=intact, probes=probes,
@@ -227,8 +234,8 @@ def run_item(item, evaluator, *, seed, n_probes, mask_ratio=0.1,
                 continue
             base = evaluator.measure(item, changed, generate=False, require_positive_gold=False)
             for draw in range(n_probes):
-                edited, n_masked, _ = paraphrase.TokenMasker(mask_ratio,
-                    random.Random(stable_seed(seed, qid, name, draw+1))).mask(changed)
+                edited, n_masked, _ = mask_spec.mask(
+                    changed, mask_ratio, random.Random(stable_seed(seed, qid, name, draw+1)))
                 selected_counts.append(n_masked)
                 measured = evaluator.measure(item, edited, generate=False, require_positive_gold=False)
                 penalties.append(evaluator.divergence(base, measured))

@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 from llm_client import create_client, make_model_tag, thinking_trace, thinking_kwargs, THINKING_COT_MAX_TOKENS, check_reasoning_support
-from paraphrase import TokenMasker, remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+from paraphrase import remove_one_step, duplicate_one_step as duplicate_step, sm_trace_fields
+import trace_masking
 
 import measures
 
@@ -22,6 +23,7 @@ PROVIDER = "vllm"
 MAX_WORKERS = 8
 SEED = 42
 MASK_RATIO = 0.1
+MASK_SPEC = None  # trace_masking.MaskSpec of the kl phase, set in main()
 N_PROBES = 1
 THINKING_MODEL = False
 DATA_PATH = "data/agieval_english.jsonl"
@@ -245,8 +247,7 @@ def process_direct(client, row, output_path):
 def apply_mask10(text, seed_str, probe_id=0):
     """Mask the reasoning trace: each token independently with probability MASK_RATIO."""
     rng = random.Random(f"{seed_str}_p{probe_id}")
-    masker = TokenMasker(mask_ratio=MASK_RATIO, rng=rng)
-    masked, _, _ = masker.mask(text)
+    masked, _, _ = trace_masking.require_spec(MASK_SPEC).mask(text, MASK_RATIO, rng)
     return masked
 
 
@@ -337,6 +338,7 @@ def process_kl(client, row, output_path, cot_rec):
             probes[name].append(result)
 
     record = {
+        **trace_masking.require_spec(MASK_SPEC).record_fields(),
         "question_id": question_id,
         "task": row["task"],
         "ground_truth": ground_truth,
@@ -394,6 +396,7 @@ def main():
     parser.add_argument("--provider", type=str, choices=["openai", "litellm", "vllm"], default="vllm")
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--phase", choices=["cot", "direct", "kl", "all"], default="all")
+    trace_masking.add_mask_arguments(parser)
     parser.add_argument("--top_logprobs", type=int, default=measures.MC_TOP_LOGPROBS,
                         help="top-k log-probabilities requested per answer position")
     parser.add_argument("--thinking-model", action="store_true",
@@ -434,6 +437,11 @@ def main():
 
     # Phase 1: CoT
     failed = []
+
+    global MASK_SPEC
+    if args.phase in ("kl", "all"):  # fail before any request when the tokenizer is unavailable
+        MASK_SPEC = trace_masking.build_mask_spec(args.mask_unit, model=MODEL, provider=PROVIDER,
+                                                  tokenizer_source=args.mask_tokenizer)
 
     if args.phase in ("cot", "all"):
         out_dir = Path("results") / f"exp1_cot_agie_{model_tag}"
@@ -478,9 +486,9 @@ def main():
         out_dir = Path("results") / f"kl_mask10_agie_{model_tag}"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / "kl_mask10.jsonl"
-        measures.check_mask_ratio(out_path.parent, MASK_RATIO, N_PROBES)
+        measures.check_mask_ratio(out_path.parent, MASK_RATIO, N_PROBES, mask_config=MASK_SPEC.config())
         measures.write_run_config(
-            out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="agieval_en", phase="kl", seed=SEED,
+            out_path, thinking_model=THINKING_MODEL, model=MODEL, dataset="agieval_en", phase="kl", **MASK_SPEC.config(), seed=SEED,
             mask_ratio=MASK_RATIO, n_probes=N_PROBES, top_logprobs=measures.MC_TOP_LOGPROBS, vocab_size=VOCAB_SIZE)
         completed = load_completed_ids(out_path)
         measures.report_cot_skips(
