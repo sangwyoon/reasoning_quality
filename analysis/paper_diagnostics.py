@@ -74,8 +74,8 @@ def valid_records(records):
 
 
 def check_mask_units(records):
-    """ValueError when records mix masking units (absent = word), or one model's records mix
-    masking tokenizers."""
+    """ValueError when records mix masking units (absent = unrecorded, a unit of its own), or
+    one model's records mix masking tokenizers."""
     measures.require_single_mask_unit((measures.mask_unit_of(r) for r in records), 'evaluation records')
     tokenizers = {}
     for record in records:

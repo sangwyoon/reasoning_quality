@@ -113,6 +113,8 @@ def main(argv=None):
     resuming, completed = out.exists(), set()
     if resuming:
         stored = json.loads((config_dir / 'run_config.json').read_text())
+        if measures.mask_unit_of(stored) == measures.UNRECORDED_MASK_UNIT:
+            p.error('masking unit of the stored run is not recorded; use a new output directory')
         changed = [k for k, v in stored_settings(a).items() if k != 'out' and stored.get(k) != v]
         if changed:
             p.error(f'resuming with settings that differ from the stored run: {changed}')

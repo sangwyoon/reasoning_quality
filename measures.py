@@ -117,7 +117,7 @@ MEASUREMENT_POLICY = {
     "choice_aliases": "strip surrounding whitespace and trailing periods; sum observed aliases",
     "unobserved_choice_aliases": "one residual vocabulary entry per absent label",
     "masking_unit": ("mask_unit in run_config.json: 'token' = model-tokenizer token (default), "
-                     "'word' = maximal non-whitespace run (records without mask_unit)"),
+                     "'word' = maximal non-whitespace run; absent = unrecorded"),
     "masking_selection": "independent Bernoulli per unit; no forced minimum",
     "masking_symbol": "<redacted_UNK>",
 }
@@ -720,15 +720,15 @@ _RESUME_KEYS = ("top_logprobs", "vocab_size", "dataset_revision", "judge_model",
                 "editor_model", "seed", "sentence_rate") + _REQUIRED_RESUME_KEYS
 
 
-# Masking unit of results written before the unit was recorded: whitespace words.
-LEGACY_MASK_UNIT = "word"
+# Reported unit of records and run configurations without ``mask_unit``: neither token nor word.
+UNRECORDED_MASK_UNIT = "unrecorded"
 
 
 def mask_unit_of(record_or_config: Any) -> str:
-    """Masking unit of a record or run configuration; absent means the legacy word unit."""
+    """Masking unit of a record or run configuration, ``unrecorded`` when absent."""
     if not isinstance(record_or_config, dict):
-        return LEGACY_MASK_UNIT
-    return record_or_config.get("mask_unit") or LEGACY_MASK_UNIT
+        return UNRECORDED_MASK_UNIT
+    return record_or_config.get("mask_unit") or UNRECORDED_MASK_UNIT
 
 
 def mask_tokenizer_key(identity: Any) -> Any:
@@ -742,9 +742,18 @@ def require_single_mask_unit(units: Any, where: str) -> Optional[str]:
     """The one masking unit of ``units`` (None when empty); ValueError when they mix."""
     found = sorted(set(units))
     if len(found) > 1:
-        raise ValueError(f"{where} mixes masking units {found}; word- and token-masked results "
-                         "are not comparable, analyse them separately")
+        raise ValueError(f"{where} mixes masking units {found}; results with different or "
+                         "unrecorded units are not comparable, analyse them separately")
     return found[0] if found else None
+
+
+def _has_results(directory: Path) -> bool:
+    return any(p.stat().st_size for p in directory.glob("*.jsonl"))
+
+
+def _unrecorded_unit_error(directory: Path) -> ValueError:
+    return ValueError(f"{directory} holds masked results whose masking unit is not recorded; "
+                      "they cannot be resumed with either --mask_unit, use a new output directory")
 
 
 def check_resume_config(directory: Any, **expected: Any) -> None:
@@ -758,11 +767,13 @@ def check_resume_config(directory: Any, **expected: Any) -> None:
     """
     directory = Path(directory)
     config = directory / "run_config.json"
-    if not config.exists() or not any(p.stat().st_size for p in directory.glob("*.jsonl")):
+    if not config.exists() or not _has_results(directory):
         return
     recorded = json.loads(config.read_text())
     for key, value in expected.items():
         if key == "mask_unit" and value is not None:
+            if mask_unit_of(recorded) == UNRECORDED_MASK_UNIT:
+                raise _unrecorded_unit_error(directory)
             if mask_unit_of(recorded) != value:
                 raise ValueError(
                     f"{directory} holds results masked in {mask_unit_of(recorded)} units, not "
@@ -789,12 +800,15 @@ def check_mask_ratio(directory: Any, mask_ratio: float, n_probes: Optional[int] 
                      mask_config: Optional[dict] = None) -> None:
     """Refuse to resume into results written with another ``mask_ratio`` (or, when given,
     another ``n_probes``, ``top_logprobs`` or ``vocab_size``, or another masking unit or
-    tokenizer from ``mask_config`` = ``MaskSpec.config()``; results without a recorded unit
-    are word-masked).
+    tokenizer from ``mask_config`` = ``MaskSpec.config()``). With ``mask_config``, results
+    without a recorded unit (no ``mask_unit``, or no ``run_config.json``) are refused.
 
     Call before ``write_run_config``, which applies the same check to every phase.
     """
     mask = dict(mask_config or {})
+    directory = Path(directory)
+    if mask.get("mask_unit") and not (directory / "run_config.json").exists() and _has_results(directory):
+        raise _unrecorded_unit_error(directory)
     check_resume_config(directory, mask_ratio=mask_ratio, n_probes=n_probes,
                         top_logprobs=top_logprobs, vocab_size=vocab_size,
                         mask_unit=mask.get("mask_unit"), mask_tokenizer=mask.get("mask_tokenizer"))

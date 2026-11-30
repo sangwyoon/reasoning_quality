@@ -270,12 +270,27 @@ def _results(tmp_path, **config):
     (tmp_path / "run_config.json").write_text(json.dumps({"mask_ratio": 0.1, "n_probes": 1, **config}))
 
 
-def test_resume_treats_unrecorded_unit_as_word(tmp_path):
+def _spec(unit):
+    return TM.MaskSpec("token", fake_trace_tokenizer()) if unit == "token" else TM.MaskSpec(unit)
+
+
+@pytest.mark.parametrize("unit", ["word", "token"])
+def test_resume_refuses_masked_results_without_a_recorded_unit(tmp_path, unit):
     _results(tmp_path)
-    measures.check_mask_ratio(tmp_path, 0.1, 1, mask_config=TM.MaskSpec("word").config())
-    with pytest.raises(ValueError, match="word units"):
-        measures.check_mask_ratio(tmp_path, 0.1, 1,
-                                  mask_config=TM.MaskSpec("token", fake_trace_tokenizer()).config())
+    with pytest.raises(ValueError, match="not recorded.*new output directory"):
+        measures.check_mask_ratio(tmp_path, 0.1, 1, mask_config=_spec(unit).config())
+
+
+@pytest.mark.parametrize("unit", ["word", "token"])
+def test_resume_refuses_masked_results_without_a_run_config(tmp_path, unit):
+    (tmp_path / "r.jsonl").write_text('{"question_id": "q"}\n')
+    with pytest.raises(ValueError, match="not recorded.*new output directory"):
+        measures.check_mask_ratio(tmp_path, 0.1, 1, mask_config=_spec(unit).config())
+
+
+def test_non_masking_resume_ignores_an_unrecorded_unit(tmp_path):
+    _results(tmp_path, teacher_forcing=measures.TEACHER_FORCING)
+    measures.write_run_config(tmp_path, teacher_forcing=measures.TEACHER_FORCING)
 
 
 def test_resume_refuses_other_unit_or_tokenizer(tmp_path):
@@ -294,7 +309,14 @@ def test_require_single_mask_unit():
     assert measures.require_single_mask_unit([], "x") is None
     with pytest.raises(ValueError, match="mixes"):
         measures.require_single_mask_unit(["token", "word"], "x")
-    assert measures.mask_unit_of({}) == "word" and measures.mask_unit_of({"mask_unit": "token"}) == "token"
+    assert measures.require_single_mask_unit(["unrecorded"] * 2, "x") == "unrecorded"
+    for recorded in ("token", "word"):
+        with pytest.raises(ValueError, match="mixes"):
+            measures.require_single_mask_unit(["unrecorded", recorded], "x")
+    assert measures.mask_unit_of({}) == measures.mask_unit_of({"mask_unit": None}) == "unrecorded"
+    assert measures.mask_unit_of({"mask_unit": "token"}) == "token"
+    with pytest.raises(ValueError):
+        TM.MaskSpec("unrecorded")
 
 
 # ---- every masking path goes through MaskSpec --------------------------------------------
@@ -373,20 +395,14 @@ def _kl_main(monkeypatch, tmp_path, name, extra):
     return module, kl_dir
 
 
+@pytest.mark.parametrize("extra", [[], ["--mask_unit", "word"]])
 @pytest.mark.parametrize("name", ["run_kl_mask10_gpqa", "run_mmlu_full", "run_math_test", "run_gsm8k"])
-def test_kl_phase_refuses_to_add_token_masks_to_legacy_word_results(monkeypatch, tmp_path, name):
-    module, kl_dir = _kl_main(monkeypatch, tmp_path, name, [])
+def test_kl_phase_refuses_results_with_an_unrecorded_unit(monkeypatch, tmp_path, name, extra):
+    module, kl_dir = _kl_main(monkeypatch, tmp_path, name, extra)
     before = (kl_dir / "run_config.json").read_text()
-    with pytest.raises(ValueError, match="word units"):
+    with pytest.raises(ValueError, match="not recorded"):
         module.main()
     assert (kl_dir / "run_config.json").read_text() == before
-    module, kl_dir = _kl_main(monkeypatch, tmp_path, name, ["--mask_unit", "word"])
-    try:
-        module.main()
-    except SystemExit:
-        pass
-    config = json.loads((kl_dir / "run_config.json").read_text())
-    assert config["mask_unit"] == "word" and config["mask_tokenizer"] is None
 
 
 def test_kl_phase_records_token_unit_and_tokenizer(monkeypatch, tmp_path):
@@ -519,8 +535,10 @@ def test_paper_analysis_refuses_mixed_units():
     from analysis.paper_diagnostics import check_mask_units
     base = {"model": "m", "mask_unit": "token", "mask_tokenizer": "t"}
     check_mask_units([base, dict(base)])
-    with pytest.raises(ValueError, match="mixes"):
-        check_mask_units([base, {"model": "m"}])  # no field: word-masked
+    check_mask_units([{"model": "m"}, {"model": "m"}])  # all unrecorded
+    for unit in ("token", "word"):
+        with pytest.raises(ValueError, match="mixes"):
+            check_mask_units([dict(base, mask_unit=unit), {"model": "m"}])
     with pytest.raises(ValueError, match="different tokenizers"):
         check_mask_units([base, dict(base, mask_tokenizer="u")])
 
@@ -534,8 +552,10 @@ def test_reader_analysis_refuses_mixed_units():
                 "necessity": 0.1, "robustness": -0.1, "error": None, **extra}
     token = {"mask_unit": "token", "mask_tokenizer": "t"}
     arg.index_records([rec("small", **token), rec("middle", **token)])
-    with pytest.raises(ValueError, match="mixes"):
-        arg.index_records([rec("small", **token), rec("middle")])
+    arg.index_records([rec("small"), rec("middle")])  # all unrecorded
+    for unit in ("token", "word"):
+        with pytest.raises(ValueError, match="mixes"):
+            arg.index_records([rec("small", mask_unit=unit), rec("middle")])
     with pytest.raises(ValueError, match="different tokenizers"):
         arg.index_records([rec("small", **token), rec("middle", mask_unit="token", mask_tokenizer="u")])
 
@@ -549,13 +569,82 @@ def test_assemble_refuses_mixed_units(tmp_path):
         row = {"question_id": "q", "error": None, **({"mask_unit": unit} if unit else {})}
         (folder / "r.jsonl").write_text(json.dumps(row) + "\n")
         assemble.read_records(folder)
-    assert assemble.MASK_UNITS == {"kl_mask10_mmlu_a": "token", "kl_mask10_mmlu_b": "word"}
+    assert assemble.MASK_UNITS == {"kl_mask10_mmlu_a": "token", "kl_mask10_mmlu_b": "unrecorded"}
     with pytest.raises(SystemExit, match="mixes"):
         assemble.assembled_mask_unit()
     folder = tmp_path / "kl_mask10_mmlu_c"
     folder.mkdir()
     (folder / "r.jsonl").write_text(json.dumps({"question_id": "q", "error": None, "mask_unit": "token"}) + "\n")
-    (folder / "run_config.json").write_text("{}")  # config without unit: word
+    (folder / "run_config.json").write_text("{}")  # config without unit: unrecorded
     with pytest.raises(SystemExit, match="mixes"):
         assemble.read_records(folder)
     assemble.MASK_UNITS.clear()
+
+
+@pytest.mark.parametrize("recorded", [None, "word"])
+def test_assemble_unrecorded_inputs(tmp_path, recorded):
+    from analysis import assemble
+    assemble.MASK_UNITS.clear()
+    for name, unit in (("kl_mask10_mmlu_a", None), ("abl_sent_mmlu_a", recorded),
+                       ("exp1_cot_mmlu_a", None)):
+        folder = tmp_path / name
+        folder.mkdir()
+        row = {"question_id": "q", "error": None, **({"mask_unit": unit} if unit else {})}
+        (folder / "r.jsonl").write_text(json.dumps(row) + "\n")
+        (folder / "run_config.json").write_text(json.dumps({"mask_unit": unit} if unit else {}))
+        assemble.read_records(folder)
+    if recorded is None:
+        assert assemble.assembled_mask_unit() == "unrecorded"
+    else:
+        with pytest.raises(SystemExit, match="mixes"):
+            assemble.assembled_mask_unit()
+    assemble.MASK_UNITS.clear()
+
+
+def _forget_mask_unit(out):
+    path = out.parent / (out.name + ".provenance") / "run_config.json"
+    config = json.loads(path.read_text())
+    del config["mask_unit"]
+    path.write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("unit", ["token", "word"])
+def test_paper_evaluation_refuses_to_resume_an_unrecorded_unit(tmp_path, monkeypatch, capsys, unit):
+    import run_paper_evaluation as runner
+    from test_paper_protocol import item, mc_evaluator
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "create_client", lambda *a: mc_evaluator().client)
+    monkeypatch.setattr(runner.measures, "openai_judge", lambda *a: None)
+    source = tmp_path / "items.jsonl"
+    source.write_text(json.dumps(item()) + "\n")
+    out = tmp_path / "a.jsonl"
+    argv = ["--items", str(source), "--model", "toy-1b", "--vocab-size", "1000", "--seed", "7",
+            "--n-probes", "1", "--n-validation-edits", "0", "--out", str(out), "--mask-unit", unit]
+    assert runner.main(argv) == 0
+    _forget_mask_unit(out)
+    before = out.read_bytes()
+    with pytest.raises(SystemExit):
+        runner.main(argv)
+    assert "not recorded; use a new output directory" in capsys.readouterr().err
+    assert out.read_bytes() == before
+
+
+@pytest.mark.parametrize("unit", ["token", "word"])
+def test_reader_runner_refuses_to_resume_an_unrecorded_unit(monkeypatch, tmp_path, capsys, unit):
+    import run_reader_generator as runner
+    from test_reader_generator import ROLES, item, mc_client, write_roles
+    monkeypatch.setattr(TM, "load_trace_tokenizer", lambda *a, **k: fake_trace_tokenizer())
+    monkeypatch.setattr(runner, "create_client", lambda *a: mc_client())
+    items = tmp_path / "items.jsonl"
+    items.write_text(json.dumps(item()) + "\n")
+    out = tmp_path / "small.jsonl"
+    argv = ["--items", str(items), "--reader-model", "toy-1b", "--roles", str(write_roles(tmp_path)),
+            "--vocab-size", "1000", "--seed", "0", "--n-probes", "2", "--out", str(out),
+            "--mask-unit", unit]
+    assert runner.main(argv) == 0
+    _forget_mask_unit(out)
+    before = out.read_bytes()
+    with pytest.raises(SystemExit):
+        runner.main(argv)
+    assert "not recorded; use a new output directory" in capsys.readouterr().err
+    assert out.read_bytes() == before

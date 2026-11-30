@@ -56,7 +56,7 @@ For each item the reader is scored with `paper_protocol.Evaluator`:
   reader of a trace receives the identical masked trace; `--mask-unit word` uses whitespace words.
   The served model is the reader, so `/tokenize` confirms the tokenizer only when the reader is
   the generator. Records and `run_config.json` hold `mask_unit` and `mask_tokenizer`; the analysis
-  refuses records that mix units, or tokenizers for one generator.
+  refuses records that mix units (an absent `mask_unit` is unrecorded, a unit of its own), or tokenizers for one generator. A run is not resumed when the stored unit is not recorded; use a new output directory.
 
 `necessity = direct gold NLL - intact gold NLL`, `robustness = -mean JS(intact, masked)`, as in
 `run_paper_evaluation.py`. The masking seed is

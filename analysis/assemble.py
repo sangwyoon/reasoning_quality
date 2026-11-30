@@ -99,8 +99,8 @@ NO_RECORD_KIND = "no_record"
 SKIPPED_LINES: Counter = Counter()
 # Records whose only failure is the judge, used for their scores, "folder" -> count; same lifetime.
 JUDGE_FAILED_USED: Counter = Counter()
-# Masking unit of every masked-trace folder read ("folder" -> "token" | "word"); same lifetime.
-# Folders written before the unit was recorded are word-masked. One assembly takes one unit.
+# Masking unit of every masked-trace folder read ("folder" -> "token" | "word" | "unrecorded");
+# same lifetime. One assembly takes one unit.
 MASK_UNITS: dict = {}
 MASKED_FOLDER_PREFIXES = ("kl_mask10_", "abl_sent_")
 

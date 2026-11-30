@@ -2,8 +2,8 @@
 
 ``--mask_unit token`` (default): the trace alone is tokenized with the model's tokenizer (no
 special tokens added) and each token is selected independently with probability lambda; a
-selected token is replaced by ``<redacted_UNK>``. ``--mask_unit word``: the earlier behaviour,
-each maximal non-whitespace run is a unit (``paraphrase.TokenMasker``).
+selected token is replaced by ``<redacted_UNK>``. ``--mask_unit word``: each maximal
+non-whitespace run is a unit (``paraphrase.TokenMasker``).
 
 Token boundaries come from the tokenizer's character offsets:
 
@@ -46,7 +46,6 @@ import paraphrase
 UNK = paraphrase.TokenMasker.UNK
 MASK_UNITS = ("token", "word")
 DEFAULT_MASK_UNIT = "token"
-LEGACY_MASK_UNIT = measures.LEGACY_MASK_UNIT
 
 Span = tuple[int, int]
 Encoder = Callable[[str], tuple[list[int], list[Span]]]
