@@ -14,6 +14,10 @@ Protocol settings and explicit implementation choices (recorded in output config
   The control runs by default when ``logp_gold_q`` and ``log_trace_len`` are
   present (``--skip-confidence-adjustment`` turns it off).
 * ``DEFAULT_MIN_VALID`` = 5 questions per (subtask, scale) cell, as in Appendix B.2.
+* ``--complete-coverage`` (off by default) is a sensitivity refit of the quadratic models
+  of the full sample on rows whose ``complete_coverage`` is True (all valid labels
+  observed / every gold position in the returned top-k). Rows with False or unknown
+  (empty) coverage are excluded and counted.
 The control's standard error is question-clustered with the LSDV
 finite-sample correction (see ``se_convention`` in the output).
 """
@@ -256,9 +260,83 @@ def confidence_fit(frame, outcome, spline_df=DEFAULT_SPLINE_DF, *, required_scal
             'design_rank': design_rank, **disclosure}
 
 
+COVERAGE_VALUES = {'true': True, '1': True, '1.0': True, 'false': False, '0': False, '0.0': False}
+MIXED_COEFFICIENTS = ('beta0', 'beta1', 'beta2')
+
+
+def _coverage_flags(frame):
+    """complete_coverage as True / False / None (unknown)."""
+    if 'complete_coverage' not in frame:
+        raise ValueError('the complete-coverage refit needs a complete_coverage column; '
+                         're-assemble the input table (coverage is never assumed)')
+    def parse(value):
+        if pd.isna(value):
+            return None
+        text = str(value).strip().lower()
+        if text not in COVERAGE_VALUES:
+            raise ValueError(f'complete_coverage must be True, False or empty, got {value!r}')
+        return COVERAGE_VALUES[text]
+    return frame['complete_coverage'].astype(object).map(parse)
+
+
+def _compare(key, full, part, names, size_key):
+    """Full-sample and complete-coverage coefficients side by side with their absolute change."""
+    row = dict(key)
+    for name in names:
+        before, after = full.get(name), part.get(name)
+        row.update({f'full_{name}': before, f'complete_{name}': after,
+                    f'abs_change_{name}': (None if before is None or after is None
+                                           else abs(after - before))})
+    row.update({f'full_{size_key}': full.get(size_key), f'complete_{size_key}': part.get(size_key),
+                'full_error': full.get('error'), 'complete_error': part.get('error')})
+    return row
+
+
+def coverage_sensitivity(frame, mixed_rows, adjusted_rows, *, min_valid, endpoint_df, spline_df):
+    """Refit the full-sample quadratic models on complete-coverage rows only."""
+    flags = _coverage_flags(frame)
+    complete = frame.loc[flags.map(lambda v: v is True)]
+    counts = {'n_rows': len(frame), 'n_complete': len(complete),
+              'n_incomplete': int(flags.map(lambda v: v is False).sum()),
+              'n_unknown': int(flags.map(lambda v: v is None).sum())}
+
+    def part_of(data, family, benchmark):
+        group = data.loc[data['family'] == family]
+        return group if benchmark == 'pooled' else group.loc[group['benchmark'] == benchmark]
+
+    mixed, cells_by_outcome = [], {}
+    for full in mixed_rows:
+        if full['subset'] != 'full':
+            continue
+        outcome = full['outcome']
+        if outcome not in cells_by_outcome:
+            cells_by_outcome[outcome] = subtask_means(complete, outcome, min_valid)
+        cells = part_of(cells_by_outcome[outcome], full['family'], full['benchmark'])
+        try:
+            part = (mixed_fit(cells, outcome, endpoint_df) if len(cells)
+                    else {'error': 'no cells with enough complete-coverage questions'})
+        except ValueError as exc:
+            part = {'error': str(exc)}
+        key = {k: full[k] for k in ('family', 'benchmark', 'outcome')}
+        mixed.append(_compare(key, full, part, MIXED_COEFFICIENTS, 'n_cells'))
+    adjusted = []
+    for full in adjusted_rows:
+        family, benchmark, outcome = full['family'], full['benchmark'], full['outcome']
+        try:
+            part = confidence_fit(part_of(complete, family, benchmark), outcome, spline_df,
+                required_scales=set(frame.loc[frame['family'] == family, 'scale_b'].dropna()))
+        except (ValueError, KeyError) as exc:
+            part = {'error': str(exc)}
+        key = {k: full[k] for k in ('family', 'benchmark', 'outcome')}
+        adjusted.append(_compare(key, full, part, ('beta2',), 'n_rows'))
+    return {'counts': counts, 'mixed_effects': mixed, 'confidence_adjustment': adjusted,
+            'definition': 'full = all rows (including unknown coverage); complete = rows with '
+                          'complete_coverage True; incomplete and unknown rows are excluded'}
+
+
 def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLINE_DF,
                  outcomes=('necessity','robustness'), correctness_covariance=None,
-                 correctness_size=None, min_valid=DEFAULT_MIN_VALID):
+                 correctness_size=None, min_valid=DEFAULT_MIN_VALID, complete_coverage=False):
     if (frame['scale_b'] <= 0).any():
         raise ValueError('scale_b must be positive')
     _require_finite(frame)
@@ -302,7 +380,11 @@ def build_report(frame, endpoint_df=DEFAULT_ENDPOINT_DF, spline_df=DEFAULT_SPLIN
     if correctness_covariance is not None:
         from analysis.statistical_contrasts import correctness_report
         correctness = correctness_report(frame,covariance=correctness_covariance,size_transform=correctness_size)
-    return {'mixed_effects': rows, 'confidence_adjustment': adjusted, 'correctness':correctness,
+    sensitivity = {}
+    if complete_coverage:
+        sensitivity['complete_coverage_sensitivity'] = coverage_sensitivity(
+            frame, rows, adjusted, min_valid=min_valid, endpoint_df=endpoint_df, spline_df=spline_df)
+    return {**sensitivity, 'mixed_effects': rows, 'confidence_adjustment': adjusted, 'correctness':correctness,
             'config': {'min_valid': min_valid,
                        # leakage_excluded keeps audited non-leaking rows only; unaudited rows drop too.
                        'n_unaudited_excluded': (int(frame['leakage'].isna().sum())
@@ -331,6 +413,8 @@ def main(argv=None):
     p.add_argument('--outcomes',nargs='+',choices=('necessity','robustness'),default=['necessity','robustness'])
     p.add_argument('--correctness-covariance',choices=('question_cluster','HC1','nonrobust'))
     p.add_argument('--correctness-size',choices=('log','linear'))
+    p.add_argument('--complete-coverage', action='store_true',
+                   help='also refit the quadratic models on rows with complete_coverage True')
     a = p.parse_args(argv)
     if a.endpoint_df is not None and not a.endpoint_df > 0:  # also rejects nan
         p.error('--endpoint-df must be positive (nan and -inf are rejected; inf = normal)')
@@ -342,11 +426,16 @@ def main(argv=None):
         p.error('--min-valid must be at least 1')
     result = build_report(load_records(a.input), a.endpoint_df,
                           None if a.skip_confidence_adjustment else a.spline_df, a.outcomes,
-                          a.correctness_covariance, a.correctness_size, a.min_valid)
+                          a.correctness_covariance, a.correctness_size, a.min_valid,
+                          a.complete_coverage)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     (out / 'inference.json').write_text(dumps_strict(result))
     pd.DataFrame(result['mixed_effects']).to_csv(out / 'mixed_effects.csv', index=False)
     pd.DataFrame(result['confidence_adjustment']).to_csv(out / 'confidence_adjustment.csv', index=False)
+    if a.complete_coverage:
+        sensitivity = result['complete_coverage_sensitivity']
+        pd.DataFrame([dict(model=name, **row) for name in ('mixed_effects', 'confidence_adjustment')
+                      for row in sensitivity[name]]).to_csv(out / 'coverage_sensitivity.csv', index=False)
     return 0
 
 

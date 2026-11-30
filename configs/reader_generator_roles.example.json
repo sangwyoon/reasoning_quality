@@ -1,0 +1,11 @@
+{
+  "example": true,
+  "note": "EXAMPLE ONLY. Copy this file, remove the \"example\" key and replace every <...> placeholder with a served checkpoint name and its parameter count in billions. The loader refuses this file as is.",
+  "families": {
+    "<FAMILY_NAME>": {
+      "small": {"model": "<SMALL_CHECKPOINT>", "scale_b": "<SMALL_SCALE_B>"},
+      "middle": {"model": "<MIDDLE_CHECKPOINT>", "scale_b": "<MIDDLE_SCALE_B>"},
+      "large": {"model": "<LARGE_CHECKPOINT>", "scale_b": "<LARGE_SCALE_B>"}
+    }
+  }
+}

@@ -171,6 +171,7 @@ def process_paraphrase(client, model, row, idx, output_path,
 
         error = None
         generated_answer = ""
+        judge_error = {}
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -187,9 +188,12 @@ def process_paraphrase(client, model, row, idx, output_path,
             generated_answer = resp.choices[0].message.content.strip()
             generated_prob = compute_avg_token_prob(resp.choices[0].logprobs.content)
 
-            is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
+            is_correct, judge_error = measures.try_judge(
+                correct_answer, generated_answer, JUDGE, question_id)
 
-            if is_correct:
+            if is_correct is None:
+                correct_prob = None  # which probability it is depends on the unknown verdict
+            elif is_correct:
                 correct_prob = generated_prob
             else:
                 tf_messages = [
@@ -232,6 +236,7 @@ def process_paraphrase(client, model, row, idx, output_path,
             "prob_delta": (None if correct_prob is None or original_correct_prob is None
                            else correct_prob - original_correct_prob),
             "error": error,
+            **judge_error,
         }
 
     except Exception as e:

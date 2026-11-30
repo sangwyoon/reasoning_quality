@@ -85,5 +85,6 @@ def test_family_least_favourable_cells():
     df.loc[5:6, "tail_mass"] = [0.002, 0.004]
     rep = rm.build_report(df, 0.7)
     assert rep["families"] == [{"family": "f", "min_pct_mc_all_choices_observed": 50.0,
+                                "min_pct_gold_positions_covered": None,
                                 "max_mean_residual_mass": pytest.approx(0.1)}]
     assert "least favourable" in rm.render_markdown(rep)

@@ -370,7 +370,7 @@ def _mcq_metrics(client, row, ground_truth, texts):
 
 
 def _open_metrics(client, row, answer_text, texts):
-    metrics, orig = {}, None
+    metrics, orig, judge_errors = {}, None, {}
     for name, text in texts.items():
         res = open_measure(client, row["prompt"], row["followup"], text, answer_text)
         if name == "orig":
@@ -385,11 +385,14 @@ def _open_metrics(client, row, answer_text, texts):
         metrics[f"kl_oh_{name}"] = measures.mean_reference_nll(probabilities, require_positive=name == "orig")
         metrics[f"reference_probability_status_{name}"] = measures.reference_probability_status(probabilities)
         metrics[f"tail_mass_{name}"] = measures.mean_tail_mass(res)
+        metrics[f"gold_covered_{name}"] = measures.gold_coverage(res)
         generated = generate_answer(client, row, text)
         metrics[f"generated_answer_{name}"] = generated
         metrics[f"predicted_{name}"] = generated
-        metrics[f"is_correct_{name}"] = measures.judge_correct(answer_text, generated, JUDGE)
-    return metrics
+        metrics[f"is_correct_{name}"], failure = measures.try_judge(
+            answer_text, generated, JUDGE, f"{row.get('question_id')} {name}")
+        judge_errors = judge_errors or failure  # the first failure; every condition is still measured
+    return {**metrics, **judge_errors}
 
 
 def _compute_item(client, editor, row, cot_rec, draw):
@@ -422,8 +425,8 @@ def _compute_item(client, editor, row, cot_rec, draw):
         "sel_indices": built["indices"],
         "sentence_pairs": built["sentence_pairs"],
         "n_trace_tokens": controls.count_tokens(reasoning),
-        **compute(client, row, ground_truth, texts),
         "error": None,
+        **compute(client, row, ground_truth, texts),
     }
 
 

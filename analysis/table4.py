@@ -20,15 +20,19 @@ Procedure (per measure, applied independently):
    ``n_questions_total`` = every question with an observed value, so the excluded
    share is ``n_questions_excluded_no_range / n_questions_total``.
 3. For each (family, benchmark, scale): the mean of normalized values over
-   questions with a ``level`` percent interval. The default ``normal_cluster``
-   uses mean +/- z * cluster-robust se, without clipping to [0,1]; it is a
-   documented alternative. The reported Table 4 uses the studentized cluster
-   bootstrap (``--ci-method studentized``). Behaviour is unchanged. Methods:
-   * ``studentized`` with at least ``MIN_CLUSTERS`` (10) clusters: bootstrap-t.
+   questions with a ``level`` percent interval. The default is ``studentized``
+   (cluster bootstrap-t), the method of the reported Table 4. A cell with fewer than
+   ``MIN_CLUSTERS`` clusters keeps its mean but gets no interval
+   (``too_few_clusters``); no other estimator is substituted. Methods:
+   * ``studentized`` with at least ``MIN_CLUSTERS`` (3) clusters: bootstrap-t.
      Clusters are resampled with replacement (``n_boot`` replicates, only used
      for these cells). Each replicate gives t* = (mean* - mean) / se*, and the interval is
      [mean - q_hi(t*) se, mean - q_lo(t*) se]; se is the cluster-robust
-     standard error of the mean. The interval need not be symmetric.
+     standard error of the mean. The interval need not be symmetric. With two
+     clusters every replicate with se* > 0 has t* = 0 (zero width), so 3 is the
+     floor. Studentized intervals with very few clusters are unstable.
+   * ``normal_cluster`` with at least ``MIN_CLUSTERS_NORMAL`` (2) clusters:
+     mean +/- z * cluster-robust se (a selectable alternative).
    * ``t_cluster`` with at least ``MIN_CLUSTERS_T`` (3) clusters: mean +/-
      t_{g-1, 1-alpha/2} * se. No bootstrap draws are used.
    No method clips intervals to [0,1] or switches estimator based on the data.
@@ -36,8 +40,13 @@ Procedure (per measure, applied independently):
 
 The resampling unit (``--cluster``) is not stated in the paper. The default,
 ``subtask`` (all questions of a subtask are drawn together), is a chosen
-default; ``question`` resamples single questions. The number of clusters and
-of distinct subtasks of each cell is recorded (``n_clusters``, ``n_subtasks``).
+default; ``question`` resamples single questions. With ``studentized`` and
+``subtask``, a (family, benchmark, measure) whose usable questions cover fewer
+than ``MIN_CLUSTERS`` distinct subtasks (for example a benchmark without a
+natural subtask) is clustered by question at every scale; the other methods
+keep the requested unit. The unit used (``cluster_unit``) and the number of
+clusters and of distinct subtasks of each cell are recorded (``n_clusters``,
+``n_subtasks``).
 
 Completeness is descriptive per (benchmark, family): only scales with at
 least one finite value of the measure in that benchmark count. A (family,
@@ -48,8 +57,8 @@ Studentized replicates with se* = 0 (for example, one cluster drawn every time)
 have no t*; they are left out of the quantiles and counted in
 ``n_boot_zero_se``. No interval is given (``ci_lo`` / ``ci_hi`` empty) when
 ``ci_status`` is ``too_few_clusters`` (below the selected method's minimum), ``zero_variance``
-(se = 0) or ``no_valid_replicates``. The normal interval requires at least two
-clusters; the optional methods use the minimum counts given above.
+(se = 0) or ``no_valid_replicates``. Each method uses the minimum cluster count
+given above.
 
 Bold markers: per (family, benchmark), the scale with the largest necessity
 mean and the one with the smallest robustness mean, compared at displayed
@@ -79,12 +88,12 @@ TRUNC_PCT = (1.0, 99.0)
 CLUSTER_UNITS = ("subtask", "question")
 DEFAULT_CLUSTER = "subtask"
 CI_METHODS = ('normal_cluster', 't_cluster', 'studentized')
-DEFAULT_CI_METHOD = 'normal_cluster'
+DEFAULT_CI_METHOD = 'studentized'
 ZERO_SE = 1e-12
-MIN_CLUSTERS = 10             # bootstrap-t needs at least this many clusters
+MIN_CLUSTERS = 3              # bootstrap-t has zero width with 2 clusters
 MIN_CLUSTERS_NORMAL = 2       # default normal-cluster interval needs at least this many clusters
 NORMAL_REFERENCE_NOTE = (
-    'The default normal_cluster reference is anti-conservative at small numbers of clusters: '
+    'The normal_cluster reference is anti-conservative at small numbers of clusters: '
     'true coverage of the nominal 99% interval is about 76% at G=2, 88% at G=3, 92% at G=4 and '
     '97% at G=10 for equal normal clusters. Use --ci-method t_cluster for a t(g-1) reference.')
 MIN_CLUSTERS_T = 3            # optional t interval needs at least this many clusters
@@ -221,6 +230,16 @@ def _empty_row(fam, bench, measure, cluster, counts) -> dict:
                 ci_status="no_usable_questions", bold=False)
 
 
+def _cluster_unit(group: pd.DataFrame, measure: str, cluster: str, ci_method: str) -> str:
+    """Unit used for one (family, benchmark, measure), the same at every scale."""
+    if cluster != "subtask" or ci_method != "studentized":
+        return cluster
+    usable = group.dropna(subset=[measure + "_norm"])
+    if usable.empty:
+        return cluster
+    return "question" if usable["subtask"].nunique() < MIN_CLUSTERS else cluster
+
+
 def build_table(df: pd.DataFrame, level: float = DEFAULT_LEVEL,
                 n_boot: int = DEFAULT_N_BOOT, seed: int = DEFAULT_SEED,
                 decimals: int = DEFAULT_DECIMALS,
@@ -268,6 +287,7 @@ def build_table(df: pd.DataFrame, level: float = DEFAULT_LEVEL,
             counts["n_questions_excluded_no_range"] = (counts["n_questions_constant"]
                                                        + counts["n_questions_incomplete_no_range"])
             counts["n_questions_total"] = int(observed["question_id"].nunique())
+            unit = _cluster_unit(sub, m, cluster, ci_method)
             per_scale = []
             for scale, cell in sub.groupby("scale_b", sort=True):
                 s = cell.dropna(subset=[m + "_norm"])
@@ -275,13 +295,13 @@ def build_table(df: pd.DataFrame, level: float = DEFAULT_LEVEL,
                     continue
                 by_q = s.groupby("question_id")
                 per_q = by_q[m + "_norm"].mean()
-                clusters = (by_q["subtask"].first() if cluster == "subtask"
+                clusters = (by_q["subtask"].first() if unit == "subtask"
                             else per_q.index).to_numpy()
                 r = intervals(per_q.to_numpy(), clusters, level, n_boot, rng, ci_method)
                 n_sub = int(s["subtask"].astype(str).nunique()
                             if s["subtask"].notna().any() else 0)
                 per_scale.append(dict(family=fam, benchmark=bench, scale_b=float(scale),
-                                      measure=m, cluster_unit=cluster, n_subtasks=n_sub,
+                                      measure=m, cluster_unit=unit, n_subtasks=n_sub,
                                       **counts, **r))
             if not per_scale:
                 rows.append(dict(_empty_row(fam, bench, m, cluster, counts),
@@ -301,11 +321,14 @@ def render_markdown(table: pd.DataFrame, level: float,
     unit = ", ".join(sorted(table["cluster_unit"].unique()))
     lines = ["# Normalized necessity / robustness by scale", "",
              f"Unbounded intervals ({level:g}%), method per cell in the `method` column: "
-             f"`normal_cluster` = mean +/- z x cluster-robust se (default implementation choice); "
-             f"`studentized` = cluster bootstrap-t with at least {MIN_CLUSTERS} "
-             f"clusters; `t_cluster` = mean +/- t(g-1) x cluster-robust se with "
+             f"`normal_cluster` = mean +/- z x cluster-robust se; "
+             f"`studentized` = cluster bootstrap-t (default) with at least {MIN_CLUSTERS} "
+             f"clusters, so cells with fewer get no interval (`too_few_clusters`); studentized intervals "
+             f"with very few clusters are unstable; `t_cluster` = mean +/- t(g-1) x cluster-robust se with "
              f"at least {MIN_CLUSTERS_T} clusters; `none` = "
-             f"no interval. No [0,1] clipping. Cluster unit: {unit}. The reported Table 4 uses "
+             f"no interval. No [0,1] clipping. Cluster unit: {unit} (column `cluster unit`; with `studentized`, "
+             f"a family, benchmark and measure with fewer than {MIN_CLUSTERS} subtasks is clustered by "
+             f"question). The reported Table 4 uses "
              f"the studentized cluster bootstrap (`--ci-method studentized`); the cluster unit of the "
              f"reported table is not recorded here and must be stated in the table note. `zero-se reps` = "
              f"studentized replicates left out because their standard error was "
@@ -317,15 +340,15 @@ def render_markdown(table: pd.DataFrame, level: float,
              f"`excluded` = constant + incomplete_no_range; `total` = all questions with an observed value, "
              f"so the excluded share is excluded / total. `n_q` is the number of questions in the mean at that scale. "
              f"Bold = largest necessity / smallest robustness mean in the family and benchmark. "
-             f"The default normal_cluster reference is anti-conservative at small numbers of clusters "
+             f"The normal_cluster reference is anti-conservative at small numbers of clusters "
              f"(true coverage of the nominal 99% interval is about 76% at G=2, 88% at G=3, 92% at G=4 and "
              f"97% at G=10 for equal normal clusters); use `--ci-method t_cluster` for a t(g-1) reference.", ""]
     for m in MEASURES:
         lines += [f"## {m}", "",
                   "| family | benchmark | scale_b | mean | n_q | incomplete | constant | "
                   "incomplete_no_range | excluded | total | "
-                  "clusters | method | interval | zero-se reps |",
-                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                  "cluster unit | clusters | method | interval | zero-se reps |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in table[table["measure"] == m].itertuples():
             mean = f.format(r.mean) if np.isfinite(r.mean) else "NA"
             mean = f"**{mean}**" if r.bold else mean
@@ -336,7 +359,7 @@ def render_markdown(table: pd.DataFrame, level: float,
                 f"| {r.family} | {r.benchmark} | {scale} | {mean} | "
                 f"{r.n_questions} | {r.n_questions_incomplete} | "
                 f"{r.n_questions_constant} | {r.n_questions_incomplete_no_range} | "
-                f"{r.n_questions_excluded_no_range} | {r.n_questions_total} | {r.n_clusters} | {r.ci_method} | {ci} | "
+                f"{r.n_questions_excluded_no_range} | {r.n_questions_total} | {r.cluster_unit} | {r.n_clusters} | {r.ci_method} | {ci} | "
                 f"{r.n_boot_zero_se} |")
         lines.append("")
     return "\n".join(lines)
@@ -359,9 +382,12 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--decimals", type=int, default=DEFAULT_DECIMALS)
     p.add_argument("--cluster", choices=CLUSTER_UNITS, default=DEFAULT_CLUSTER,
-                   help="bootstrap resampling unit (not stated in the paper)")
+                   help="bootstrap resampling unit (not stated in the paper); with studentized, "
+                        f"subtask falls back to question below {MIN_CLUSTERS} subtasks")
     p.add_argument('--ci-method', choices=CI_METHODS, default=DEFAULT_CI_METHOD,
-                   help='interval method; the reported Table 4 uses studentized (cluster bootstrap-t)')
+                   help='interval method (default: studentized cluster bootstrap-t, as in the reported '
+                        f'Table 4; cells with fewer than {MIN_CLUSTERS} clusters get no interval, and very '
+                        'few clusters give unstable intervals)')
     return p.parse_args(argv)
 
 
@@ -376,13 +402,17 @@ def main(argv=None) -> int:
                               min_clusters_studentized=MIN_CLUSTERS,
                               min_clusters_t_interval=MIN_CLUSTERS_T,
                               ci_method=a.ci_method, ci_clipping=False,
+                              studentized_cluster_note='With studentized and cluster=subtask, a (family, benchmark, '
+                                  'measure) with fewer than min_clusters_studentized subtasks is clustered by '
+                                  'question; see cluster_unit of each row. Studentized intervals with very few '
+                                  'clusters are unstable.',
                               normal_reference_note=NORMAL_REFERENCE_NOTE,
                               question_counts_note='n_questions_incomplete = incomplete with a range (normalized, kept); '
                                   'n_questions_constant = complete and constant (excluded); '
                                   'n_questions_incomplete_no_range = incomplete and range-free (excluded); '
                                   'n_questions_excluded_no_range = constant + incomplete_no_range; '
                                   'n_questions_total = questions with an observed value.',
-                              ci_method_provenance='Implementation choice; original manuscript estimator unspecified.',
+                              ci_method_provenance='Default studentized by user decision; original manuscript estimator unspecified.',
                               normalization_scope='available scales per benchmark/family/question',
                               boot_chunk=BOOT_CHUNK), Path(a.out))
     return 0

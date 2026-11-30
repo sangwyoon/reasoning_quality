@@ -13,7 +13,10 @@ flagged under two scores:
   R and the same confidence column; risk = predicted probability of y = 1.
 
 The catch rate (recall) is the share of held-out y = 1 rows that are flagged;
-precision is the share of flagged rows with y = 1. The
+precision is the share of flagged rows with y = 1. Every
+budget also reports the integer counts behind both: flagged rows, true positives per
+score, all y = 1 rows and N (held-out rows); the markdown prints rates to 6 decimals.
+The
 interval for the difference (logistic - confidence) is a percentile cluster
 bootstrap over held-out questions: questions are resampled with replacement
 and the top-k flagging is recomputed inside each replicate. It is conditional
@@ -72,6 +75,11 @@ def catch_rate(y: np.ndarray, risk: np.ndarray, budget: float) -> float:
     return float(y[top_rows(risk, budget)].sum() / total)
 
 
+def true_positives(y: np.ndarray, risk: np.ndarray, budget: float) -> int:
+    """Number of flagged rows with y == 1."""
+    return int(y[top_rows(risk, budget)].sum())
+
+
 def fit_logistic_risk(train: pd.DataFrame, test: pd.DataFrame, conf_kind: str,
                       C: float = DEFAULT_C) -> np.ndarray:
     from sklearn.linear_model import LogisticRegression
@@ -122,6 +130,9 @@ def build_report(data: pd.DataFrame, info: dict, budgets=DEFAULT_BUDGETS,
         c_conf, c_log = catch_rate(y, risk_conf, b), catch_rate(y, risk_log, b)
         rows.append({
             "budget": float(b), "n_flagged": n_flagged(len(y), b),
+            "n_rows": int(len(y)), "n_positives": int(y.sum()),
+            "true_positives_confidence": true_positives(y, risk_conf, b),
+            "true_positives_logistic": true_positives(y, risk_log, b),
             "catch_confidence": c_conf, "catch_logistic": c_log,
             "difference": c_log - c_conf,
             "precision_confidence": precision(y, risk_conf, b),
@@ -158,19 +169,21 @@ def render_markdown(report: dict) -> str:
              f"the drop can change the question universe and therefore the split.", "",
              "R definition: " + ", ".join(f"{k}={v}" for k, v in
                                           (report['data'].get('robustness_definition') or {}).items()) + ".", "",
-             "| budget | flagged rows | precision (confidence) | precision "
+             "| budget | flagged rows | N | positives | TP (confidence) | TP (logistic) | "
+             "precision (confidence) | precision "
              "(logistic N, R, confidence) | catch (confidence) | catch (logistic "
              "N, R, confidence) | difference | interval |",
-             "|---|---|---|---|---|---|---|---|"]
+             "|" + "---|" * 12]
     for r in report["budgets"]:
         ci = r["difference_ci"]
-        ci_s = "NA" if ci is None else f"[{ci[0]:.3f}, {ci[1]:.3f}]"
+        ci_s = "NA" if ci is None else f"[{ci[0]:.6f}, {ci[1]:.6f}]"
         if r["n_boot_dropped"]:
             ci_s += f" ({r['n_boot_dropped']} undefined replicates dropped)"
-        lines.append(f"| {r['budget']:.0%} | {r['n_flagged']} | "
-                     f"{r['precision_confidence']:.3f} | {r['precision_logistic']:.3f} | "
-                     f"{r['catch_confidence']:.3f} | {r['catch_logistic']:.3f} | "
-                     f"{r['difference']:.3f} | {ci_s} |")
+        lines.append(f"| {r['budget']:.0%} | {r['n_flagged']} | {r['n_rows']} | {r['n_positives']} | "
+                     f"{r['true_positives_confidence']} | {r['true_positives_logistic']} | "
+                     f"{r['precision_confidence']:.6f} | {r['precision_logistic']:.6f} | "
+                     f"{r['catch_confidence']:.6f} | {r['catch_logistic']:.6f} | "
+                     f"{r['difference']:.6f} | {ci_s} |")
     return "\n".join(lines) + "\n"
 
 

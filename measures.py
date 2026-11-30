@@ -1290,6 +1290,59 @@ def judge_correct(gold: str, pred: str, judge: Optional[Callable[[str, str], boo
     return judge(gold, pred)
 
 
+JUDGE_ERROR_STAGE = "judge"
+
+
+def try_judge(gold: str, pred: str, judge: Optional[Callable[[str, str], bool]],
+              item_id: str) -> tuple[Optional[bool], dict[str, Any]]:
+    """``(verdict, error fields)`` of ``judge_correct``; the fields are empty on success.
+
+    A failed judge call leaves the verdict unknown (None, never False). The fields
+    (``error``, ``error_kind``, ``error_stage``) are merged into a record that keeps its
+    scores and trace; its ``error`` makes a resumed run retry the item.
+    """
+    try:
+        return judge_correct(gold, pred, judge), {}
+    except Exception as exc:
+        print(f"[ERROR] {item_id}: judge failed: {exc}", file=sys.stderr)
+        return None, {"error": f"judge: {describe_exception(exc)}", "error_kind": error_kind(exc),
+                      "error_stage": JUDGE_ERROR_STAGE}
+
+
+def is_judge_only_error(record: Mapping[str, Any]) -> bool:
+    """True for a record whose only failure is the correctness judge (its scores are measured)."""
+    return record.get("error") is not None and record.get("error_stage") == JUDGE_ERROR_STAGE
+
+
+def gold_coverage(results: Sequence[Any]) -> Optional[list[bool]]:
+    """Per teacher-forced position, whether the gold token was among the returned top-k.
+
+    ``results`` are ``(gold_key, distribution, mass)`` triples; None when there are none.
+    """
+    if not results:
+        return None
+    return [token in dist for token, dist, _ in results]
+
+
+def combine_coverage(flags: Iterable[Optional[bool]]) -> Optional[bool]:
+    """Coverage of an observation from its contexts: False if any is incomplete, True if all are
+    known complete, else (unknown, or no context) None."""
+    values = list(flags)
+    if any(flag is False for flag in values):
+        return False
+    return True if values and all(flag is True for flag in values) else None
+
+
+def labels_complete(n_missing: Any) -> Optional[bool]:
+    """Multiple choice: all valid labels were observed (None when not recorded)."""
+    return None if n_missing is None else n_missing == 0
+
+
+def positions_complete(covered: Optional[Sequence[bool]]) -> Optional[bool]:
+    """Open-ended: every gold position was covered (None when not recorded)."""
+    return all(covered) if covered else None
+
+
 def answers_equivalent(
     gold: str,
     pred: str,

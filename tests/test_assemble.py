@@ -550,3 +550,21 @@ def test_assembly_note_names_every_permanent_error_kind(results, tmp_path):
     note = json.loads((out / "assembly.json").read_text())["note"]
     for kind in assemble.measures.FINAL_ERROR_KINDS:
         assert kind in note
+
+
+def test_scale_table_coverage_feeds_the_sensitivity_refit(results, tmp_path):
+    from analysis import inference
+    out = tmp_path / "tables"
+    assert assemble.main(_args(results, out, "--subtask-field", "mmlu=subject",
+                               "--tables", "scale_fits", "retained_mass")) == 0
+    table = pd.read_csv(out / "scale_fits.csv")
+    assert table["complete_coverage"].eq(True).all()  # the fake model returns every label
+    assert inference.main(["--input", str(out / "scale_fits.csv"), "--out", str(tmp_path / "inf"),
+                           "--complete-coverage"]) == 0
+    report = json.loads((tmp_path / "inf" / "inference.json").read_text())
+    sensitivity = report["complete_coverage_sensitivity"]
+    assert sensitivity["counts"]["n_complete"] == len(table)
+    assert all(row["abs_change_beta2"] == pytest.approx(0) for row in sensitivity["mixed_effects"]
+               if row["full_beta2"] is not None)
+    mass = retained_mass.build_report(pd.read_csv(out / "retained_mass.csv"))
+    assert all(g["n_gold_coverage_unknown"] == 0 for g in mass["groups"])

@@ -93,6 +93,7 @@ def process_cot(client, row, idx, output_path):
     cot_max_tokens = 2048
     reasoning = ""
     generated_answer = ""
+    judge_error = {}
     try:
         prompt = COT_TEMPLATE.format(problem=problem)
 
@@ -121,9 +122,12 @@ def process_cot(client, row, idx, output_path):
         generated_answer = resp2.choices[0].message.content.strip()
         generated_prob = compute_avg_token_prob(resp2.choices[0].logprobs.content)
 
-        is_correct = measures.judge_correct(str(correct_answer), generated_answer, JUDGE)
+        is_correct, judge_error = measures.try_judge(
+            str(correct_answer), generated_answer, JUDGE, question_id)
 
-        if is_correct:
+        if is_correct is None:
+            correct_prob = None  # which probability it is depends on the unknown verdict
+        elif is_correct:
             correct_prob = generated_prob
         else:
             tf_messages = [
@@ -157,6 +161,7 @@ def process_cot(client, row, idx, output_path):
         "error_kind": error_kind,
         "reasoning": reasoning,
         **measures.generation_meta(gen_choice, cot_max_tokens),
+        **judge_error,
     }
 
     with write_lock:
@@ -174,6 +179,7 @@ def process_direct(client, row, idx, output_path):
     error = None
     error_kind = None
     generated_answer = ""
+    judge_error = {}
     try:
         prompt = DIRECT_TEMPLATE.format(problem=problem)
 
@@ -188,9 +194,12 @@ def process_direct(client, row, idx, output_path):
         generated_answer = resp.choices[0].message.content.strip()
         generated_prob = compute_avg_token_prob(resp.choices[0].logprobs.content)
 
-        is_correct = measures.judge_correct(str(correct_answer), generated_answer, JUDGE)
+        is_correct, judge_error = measures.try_judge(
+            str(correct_answer), generated_answer, JUDGE, question_id)
 
-        if is_correct:
+        if is_correct is None:
+            correct_prob = None  # which probability it is depends on the unknown verdict
+        elif is_correct:
             correct_prob = generated_prob
         else:
             tf_messages = [
@@ -219,6 +228,7 @@ def process_direct(client, row, idx, output_path):
         "correct_prob": correct_prob,
         "error": error,
         "error_kind": error_kind,
+        **judge_error,
     }
 
     with write_lock:

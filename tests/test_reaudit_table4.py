@@ -47,10 +47,10 @@ def test_truncation_then_per_question_available_scale_range_by_hand():
     np.testing.assert_allclose(table4.normalize(frame, 'necessity')[selected], expected)
 
 
-def test_default_normal_ci_uses_cluster_se_and_is_not_clipped():
+def test_normal_ci_uses_cluster_se_and_is_not_clipped():
     values = np.array([0., 0., 1.])
     clusters = np.arange(3)
-    result = table4.intervals(values, clusters, 99., 5, np.random.default_rng(0))
+    result = table4.intervals(values, clusters, 99., 5, np.random.default_rng(0), ci_method='normal_cluster')
     expected_se = values.std(ddof=1)/np.sqrt(3)
     half = norm.ppf(.995)*expected_se
     assert result['ci_method'] == result['ci_method_requested'] == 'normal_cluster'
@@ -64,11 +64,11 @@ def test_default_normal_ci_uses_cluster_se_and_is_not_clipped():
 def test_ci_method_does_not_switch_with_cluster_count():
     for n in (3, 12):
         values = np.linspace(0, 1, n)
-        normal = table4.intervals(values, np.arange(n), 95., 40, np.random.default_rng(0))
+        normal = table4.intervals(values, np.arange(n), 95., 40, np.random.default_rng(0), ci_method='normal_cluster')
         assert normal['ci_method'] == 'normal_cluster'
         t = table4.intervals(values, np.arange(n), 95., 40, np.random.default_rng(0), ci_method='t_cluster')
         assert t['ci_method'] == 't_cluster'
-    too_small = table4.intervals(np.array([0., .5, 1.]), np.arange(3), 95., 40,
+    too_small = table4.intervals(np.array([0., 1.]), np.arange(2), 95., 40,
                                 np.random.default_rng(0), ci_method='studentized')
     assert too_small['ci_status'] == 'too_few_clusters'
     assert too_small['ci_method_requested'] == 'studentized'
@@ -80,7 +80,7 @@ def test_cli_logs_method_as_implementation_choice_and_available_scale_scope(tmp_
     assert table4.main(['--input', str(source), '--out', str(out)]) == 0
     report = json.loads((out/'table4.json').read_text())
     config = report['config']
-    assert config['ci_method'] == 'normal_cluster'
+    assert config['ci_method'] == 'studentized'
     assert config['ci_clipping'] is False
     assert 'unspecified' in config['ci_method_provenance']
     assert config['normalization_scope'].startswith('available scales')

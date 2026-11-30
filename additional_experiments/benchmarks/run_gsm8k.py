@@ -130,6 +130,7 @@ def process_cot(client, row, idx, output_path):
     cot_max_tokens = THINKING_COT_MAX_TOKENS if THINKING_MODEL else 2048
     reasoning = ""
     generated_answer = ""
+    judge_error = {}
     try:
         prompt = COT_TEMPLATE.format(problem=problem)
         resp1 = client.chat.completions.create(
@@ -151,8 +152,9 @@ def process_cot(client, row, idx, output_path):
         generated_answer = (resp2.choices[0].message.content or "").strip()
         generated_prob = (compute_avg_token_prob(resp2.choices[0].logprobs.content)
                           if generated_answer else None)
-        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
-        correct_prob = generated_prob if is_correct else 0.0
+        is_correct, judge_error = measures.try_judge(correct_answer, generated_answer, JUDGE, question_id)
+        # Without a verdict correct_prob is unknown (it is 0 only for a judged-wrong answer).
+        correct_prob = None if is_correct is None else generated_prob if is_correct else 0.0
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
@@ -173,6 +175,7 @@ def process_cot(client, row, idx, output_path):
         "error_kind": error_kind,
         "reasoning": reasoning,
         **measures.generation_meta(gen_choice, cot_max_tokens),
+        **judge_error,
     }
     with write_lock:
         with open(output_path, "a") as f:
@@ -190,6 +193,7 @@ def process_direct(client, row, idx, output_path):
     error = None
     error_kind = None
     generated_answer = ""
+    judge_error = {}
     try:
         prompt = DIRECT_TEMPLATE.format(problem=problem)
         resp = client.chat.completions.create(
@@ -198,8 +202,9 @@ def process_direct(client, row, idx, output_path):
         generated_answer = (resp.choices[0].message.content or "").strip()
         generated_prob = (compute_avg_token_prob(resp.choices[0].logprobs.content)
                           if generated_answer else None)
-        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
-        correct_prob = generated_prob if is_correct else 0.0
+        is_correct, judge_error = measures.try_judge(correct_answer, generated_answer, JUDGE, question_id)
+        # Without a verdict correct_prob is unknown (it is 0 only for a judged-wrong answer).
+        correct_prob = None if is_correct is None else generated_prob if is_correct else 0.0
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
@@ -217,6 +222,7 @@ def process_direct(client, row, idx, output_path):
         "correct_prob": correct_prob,
         "error": error,
         "error_kind": error_kind,
+        **judge_error,
     }
     with write_lock:
         with open(output_path, "a") as f:
@@ -311,6 +317,10 @@ def process_kldiv(client, row, idx, output_path, cot_rec):
         "kl_direct_cot_infinite": math.isinf(avg(kl_direct_cot_list)),
         "kl_onehot_cot_per_token": kl_onehot_cot_list,
         "kl_onehot_direct_per_token": kl_onehot_direct_list,
+        "tail_mass": {"cot": measures.mean_tail_mass(cot_results),
+                      "direct": measures.mean_tail_mass(direct_results)},
+        "gold_covered": {"cot": measures.gold_coverage(cot_results),
+                         "direct": measures.gold_coverage(direct_results)},
         "is_cot_correct": cot_rec.get("is_correct", False),
     }
     with write_lock:
@@ -407,6 +417,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
         **sm_trace_fields(reasoning),
         "tail_mass": tail_masses,
+        "gold_covered": {name: measures.gold_coverage(res) for name, res in tf_results.items()},
         "reference_probability_status": {key: measures.reference_probability_status([
             measures.completed_token_prob(d, mass, token, VOCAB_SIZE) for token, d, mass in values])
             for key, values in tf_results.items()},

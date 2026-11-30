@@ -2,15 +2,25 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.env.*
+!.env.example
 .venv/
 logs/
+*.log
+nohup.out
 
 # experiment outputs
 results/
+ablation_*/
 run/
 tables/
 out/
 data/
+*.jsonl
+*.csv
+*.parquet
+*.provenance/
+excluded_questions.json
 .DS_Store
 venv/
 .claude/

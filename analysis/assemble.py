@@ -2,7 +2,10 @@
 
 Writes ``<out>/{predictive_value,flagging,retained_mass,table4,scale_fits}.csv``,
 one row per (model, benchmark, question) except ``retained_mass`` (one row per
-item and condition). Records with an ``error`` are not used (``assembly.json`` counts the error-only items per
+item and condition). Records with an ``error`` are not used, except that open-ended
+direct records (for ``table4`` / ``scale_fits``) and every ``retained_mass`` source also
+use records whose only failure is the correctness judge (``error_stage: judge``: the
+scores are measured; counted in ``assembly.json`` as ``judge_failed_records_used``) (``assembly.json`` counts the error-only items per
 (model, benchmark) and ``error_kind``); for a question
 stored more than once the last error-free record counts.
 
@@ -12,7 +15,14 @@ directory) use only the direct run and the mask-10% run:
 * ``necessity``: ``-kl_oh_cot`` of the mask-10% run (gold log-probability with
   the intact trace) minus the gold log-probability of the direct run;
 * ``robustness``: ``-js_cot_cotm`` of the mask-10% run;
-* ``subtask``: the field of the CoT record named by ``--subtask-field``.
+* ``subtask``: the field of the CoT record named by ``--subtask-field``;
+* ``complete_coverage``: True when, in the direct run, the intact trace and every mask
+  probe, all valid labels were observed (multiple choice) or every gold position was
+  among the returned top-k (open-ended); False when any is not; empty when unknown
+  (the records do not hold the information, or there is no direct record).
+
+``retained_mass`` rows of open-ended records that store ``gold_covered`` carry
+``n_gold_positions`` and ``n_gold_covered`` (empty for records written without it).
 
 Column definitions of ``predictive_value`` and ``flagging``:
 
@@ -87,19 +97,24 @@ NO_RECORD_KIND = "no_record"
 # Undecodable (e.g. truncated) jsonl lines skipped by ``read_records``, "folder/file" -> count;
 # reset by ``build_tables`` and written to ``assembly.json``.
 SKIPPED_LINES: Counter = Counter()
+# Records whose only failure is the judge, used for their scores, "folder" -> count; same lifetime.
+JUDGE_FAILED_USED: Counter = Counter()
 
 
-def read_records(directory: Path) -> tuple[dict, dict]:
+def read_records(directory: Path, use_judge_failed: bool = False) -> tuple[dict, dict]:
     """(question_id -> last error-free record, {id: error_kind} of ids that only have
     error records; the kind is that of the last error record, ``unknown`` for legacy
     records without ``error_kind``).
 
     Several error-free records of one item (reruns) must agree on ground_truth and
-    prompt_sha256 when both carry them; a conflict raises instead of picking one."""
+    prompt_sha256 when both carry them; a conflict raises instead of picking one.
+
+    With ``use_judge_failed`` (readers that use scores only, never correctness) an item
+    without an error-free record takes its last record whose only error is the judge."""
     files = sorted(directory.glob("*.jsonl"))
     if not files:
         raise SystemExit(f"no runner output in {directory}")
-    good, failed = {}, {}
+    good, failed, unjudged = {}, {}, {}
     for path in files:
         rows, n_skipped = read_jsonl_counted(path)
         SKIPPED_LINES[f"{directory.name}/{path.name}"] += n_skipped
@@ -114,6 +129,12 @@ def read_records(directory: Path) -> tuple[dict, dict]:
                 good[record["question_id"]] = record
             else:
                 failed[record["question_id"]] = record.get("error_kind") or UNKNOWN_ERROR_KIND
+                if use_judge_failed and measures.is_judge_only_error(record):
+                    unjudged[record["question_id"]] = record
+    used = {q: record for q, record in unjudged.items() if q not in good}
+    if used:
+        JUDGE_FAILED_USED[directory.name] = len(used)
+        good.update(used)
     return good, {q: kind for q, kind in failed.items() if q not in good}
 
 
@@ -130,6 +151,11 @@ def load_models(path: str) -> dict:
     return models
 
 
+def known_coverage(flag) -> dict:
+    """``coverage_q`` entry of a question-only record; absent when unknown."""
+    return {} if flag is None else {"coverage_q": flag}
+
+
 def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | None = None,
                   failed: dict | None = None) -> dict:
     """question_id -> question-only columns from the direct run.
@@ -140,10 +166,17 @@ def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | N
     (``{id: error_kind}``) are added to ``failed``."""
     if benchmark in OPEN_DIRECT:
         folder, key = OPEN_DIRECT[benchmark]
-        records, direct_failed = read_records(results / folder.format(tag=tag))
+        records, direct_failed = read_records(results / folder.format(tag=tag), use_judge_failed=True)
         if failed is not None:
             failed.update(direct_failed)
-        return {q: {"logp_gold_q": -r[key]} for q, r in records.items()}
+        out = {}
+        for q, r in records.items():
+            covered = r.get("gold_covered")
+            if isinstance(covered, dict):  # gsm8k: one record holds both conditions
+                covered = covered.get("direct")
+            out[q] = {"logp_gold_q": -r[key],
+                      **known_coverage(measures.positions_complete(covered))}
+        return out
     records, direct_failed = read_records(results / f"exp2_direct_{benchmark}_{tag}")
     if failed is not None:
         failed.update(direct_failed)
@@ -158,8 +191,20 @@ def question_only(results: Path, benchmark: str, tag: str, rejected: Counter | N
         out[q] = {"ground_truth": r["ground_truth"],
                   "p_q_max": max(r["top_probs"].values()),
                   "correct_qonly": int(r["predicted"] == r["ground_truth"]),
-                  "logp_gold_q": logp_gold_q}
+                  "logp_gold_q": logp_gold_q,
+                  **known_coverage(measures.labels_complete(r.get("n_choices_missing")))}
     return out
+
+
+def mask_coverage(record: dict, benchmark: str) -> list:
+    """Coverage flags of the intact trace and every mask probe of one mask-10% record."""
+    keys = ["cot"] + measures.probe_keys("cot_m", int(record.get("n_probes") or
+                                                      len(record.get("predicted_probes") or [None])))
+    if benchmark in MC_BENCHMARKS:
+        missing = record.get("n_choices_missing") or {}
+        return [measures.labels_complete(missing.get(k)) for k in keys]
+    covered = record.get("gold_covered") or {}
+    return [measures.positions_complete(covered.get(k)) for k in keys]
 
 
 def negate(value):
@@ -256,6 +301,7 @@ def item_rows(results: Path, model: str, meta: dict, benchmark: str, args, failu
     n_no_probe, n_emptied = 0, 0
     for qid, record in validation.items():
         q = dict(direct.get(qid, {}))
+        q.pop("coverage_q", None)  # coverage belongs to the scale tables only
         gold = q.pop("ground_truth", record["ground_truth"])
         if gold != record["ground_truth"]:
             raise SystemExit(f"{model} {benchmark} {qid}: direct and ablation runs "
@@ -322,6 +368,8 @@ def scale_rows(results: Path, model: str, meta: dict, benchmark: str, failures=N
             "benchmark": benchmark, "scale_b": float(meta["size_b"]),
             "necessity": (-record["kl_oh_cot"] - q["logp_gold_q"] if q else None),
             "robustness": negate(record["js_cot_cotm"]),
+            "complete_coverage": measures.combine_coverage(
+                [q.get("coverage_q")] + mask_coverage(record, benchmark)),
         })
     print(f"{model} {benchmark} (scale): {len(rows)} items; {len(failed)} with only error "
           f"records {dict(Counter(failed.values()))}; {sum(q not in direct for q in masked)} without direct run",
@@ -372,7 +420,8 @@ def add_agree_rate(frame: pd.DataFrame, path: str) -> pd.DataFrame:
 def _mass_rows(record: dict, prefix: str) -> list:
     """(condition, choice_mass_observed, tail_mass, n_choices_missing) of one record."""
     found = {}
-    for column in ("choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing"):
+    for column in ("choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing",
+                   "gold_covered"):
         for key, value in record.items():
             if key == column and isinstance(value, dict):
                 for name, v in value.items():
@@ -384,8 +433,12 @@ def _mass_rows(record: dict, prefix: str) -> list:
                     found.setdefault(condition, {})[column] = value
     if record.get("correct_tail_mass") is not None:
         found.setdefault(prefix, {})["tail_mass"] = record["correct_tail_mass"]
+    for values in found.values():
+        covered = values.pop("gold_covered", None)
+        if covered:
+            values.update(n_gold_positions=len(covered), n_gold_covered=sum(covered))
     return [{"condition": c, **v} for c, v in found.items()
-            if "choice_mass_observed" in v or "tail_mass" in v]
+            if {"choice_mass_observed", "tail_mass", "n_gold_positions"} & set(v)]
 
 
 def mass_table(results: Path, models: dict, benchmarks: list) -> pd.DataFrame:
@@ -399,11 +452,14 @@ def mass_table(results: Path, models: dict, benchmarks: list) -> pd.DataFrame:
                        (f"abl_sent_{benchmark}_{tag}", "sent")]
             sources += [(p.name, "sent") for p in
                         sorted(results.glob(f"abl_sent_{benchmark}_{tag}_draw*"))]
+            if benchmark in OPEN_DIRECT:  # open-ended question-only / teacher-forced direct run
+                sources.append((OPEN_DIRECT[benchmark][0].format(tag=tag),
+                                "kldiv" if benchmark == "gsm8k" else "question_only"))
             for folder, prefix in sources:
                 if not (results / folder).is_dir():
                     continue
                 _, sep, draw = folder.rpartition(f"{tag}_draw")
-                for qid, record in read_records(results / folder)[0].items():
+                for qid, record in read_records(results / folder, use_judge_failed=True)[0].items():
                     for row in _mass_rows(record, prefix):
                         if sep:
                             row["condition"] += f"_draw{draw}"
@@ -412,7 +468,8 @@ def mass_table(results: Path, models: dict, benchmarks: list) -> pd.DataFrame:
     if not rows:
         raise SystemExit(f"no retained-mass fields found under {results}")
     columns = ["model", "family", "benchmark", "condition", "question_id",
-               "choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing"]
+               "choice_mass_observed", "tail_mass", "topk_mass", "topk_count", "n_choices_missing",
+               "n_gold_positions", "n_gold_covered"]
     return pd.DataFrame(rows).reindex(columns=columns)
 
 
@@ -444,6 +501,7 @@ def check_arguments(args) -> dict:
 def build_tables(args, failures=None) -> dict:
     fields = check_arguments(args)
     SKIPPED_LINES.clear()
+    JUDGE_FAILED_USED.clear()
     results, models = Path(args.results), load_models(args.models)
     tables = {}
     if "retained_mass" in args.tables:
@@ -469,7 +527,8 @@ def build_tables(args, failures=None) -> dict:
             print(f"{scale}: robustness is from the mask-10% run; --robustness "
                   f"{args.robustness} does not apply", file=sys.stderr)
         frame = pd.DataFrame([row for cell in cells for row in scale_rows(results, *cell, failures)])
-        long = add_subtasks(frame, results, fields).reindex(columns=list(table4.REQUIRED))
+        long = add_subtasks(frame, results, fields).reindex(
+            columns=list(table4.REQUIRED) + ["complete_coverage"])
         tables.update({t: long for t in scale})
     return tables
 
@@ -528,6 +587,7 @@ def main(argv=None) -> int:
         {"arguments": argument_record(args),
          "error_only_items_by_error_kind": failure_report(failures),
          "skipped_lines": dict(sorted(SKIPPED_LINES.items())),
+         "judge_failed_records_used": dict(sorted(JUDGE_FAILED_USED.items())),
          "note": "items with only error records, by the error_kind of their last error record "
                  f"({' / '.join(sorted(measures.FINAL_ERROR_KINDS))} are permanent rejections; "
                  "other kinds are transient failures; records without error_kind count as unknown); "

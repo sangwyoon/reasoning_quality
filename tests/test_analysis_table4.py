@@ -24,8 +24,8 @@ def make_records(n_q=40, n_sub=4, peak=4.0, seed=0, noise=0.05):
     return pd.DataFrame(rows)
 
 
-def test_default_uses_explicit_unbounded_normal_cluster_interval():
-    tab = table4.build_table(make_records(), n_boot=300, seed=1)
+def test_explicit_unbounded_normal_cluster_interval():
+    tab = table4.build_table(make_records(), n_boot=300, seed=1, ci_method='normal_cluster')
     assert not [c for c in tab.columns if c.startswith(("pct_", "norm_"))]
     assert (tab["cluster_unit"] == "subtask").all() and (tab["n_clusters"] == 4).all()
     assert (tab["n_subtasks"] == 4).all()
@@ -118,7 +118,7 @@ def test_studentized_interval_is_unbounded_without_clipping():
 def test_cluster_mean_stays_the_mean_over_questions():
     values = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.5])
     clusters = np.array(["a", "a", "a", "a", "b", "c"])
-    out = table4.intervals(values, clusters, 99.0, 200, np.random.default_rng(0))
+    out = table4.intervals(values, clusters, 99.0, 200, np.random.default_rng(0), ci_method='normal_cluster')
     assert out["mean"] == pytest.approx(0.25)
     assert (out["n_questions"], out["n_clusters"]) == (6, 3)
     resid = np.array([0.0 - 4 * 0.25, 1.0 - 0.25, 0.5 - 0.25])
@@ -198,7 +198,7 @@ def test_cli(tmp_path):
     assert payload["config"]["cluster"] == "subtask"
     cfg = payload["config"]
     assert cfg["trunc_pct"] == [1.0, 99.0] and cfg["zero_se"] == 1e-12
-    assert cfg["min_clusters_studentized"] == 10 and cfg["min_clusters_t_interval"] == 3
+    assert cfg["min_clusters_studentized"] == 3 and cfg["min_clusters_t_interval"] == 3
     row = payload["rows"][0]
     for k in ("n_clusters", "n_subtasks", "ci_method", "clipped",
               "n_questions_incomplete", "n_questions_constant"):
@@ -278,3 +278,78 @@ def test_markdown_renders_nonfinite_scale_and_mean_as_na(tmp_path):
 
 def test_config_key_names_t_interval_threshold():
     assert table4.MIN_CLUSTERS_T == 3 and not hasattr(table4, "MIN_CLUSTERS_PERCENTILE")
+
+
+@pytest.mark.parametrize("n_clusters", [1, 2])
+def test_studentized_gives_no_interval_below_three_clusters(n_clusters):
+    values = np.array([0.0, 0.3, 1.0, 0.7])
+    clusters = np.arange(4) % n_clusters
+    out = table4.intervals(values, clusters, 99.0, 500, np.random.default_rng(0))
+    assert out["ci_status"] == "too_few_clusters" and out["ci_method"] == "none"
+    assert np.isnan(out["ci_lo"]) and np.isnan(out["ci_hi"])
+
+
+def test_studentized_interval_at_three_clusters_has_nonzero_width():
+    assert table4.MIN_CLUSTERS == 3
+    out = table4.intervals(np.array([0.0, 0.3, 1.0]), np.arange(3), 99.0, 500,
+                           np.random.default_rng(0))
+    assert out["ci_status"] == "ok" and out["ci_method"] == "studentized"
+    assert out["ci_hi"] - out["ci_lo"] > 0
+
+
+@pytest.mark.parametrize("n_sub", [1, 2])
+def test_studentized_clusters_by_question_when_subtasks_are_too_few(n_sub):
+    df = make_records(n_q=12, n_sub=n_sub)
+    tab = table4.build_table(df, n_boot=50, seed=0)
+    assert (tab["cluster_unit"] == "question").all()
+    assert (tab["n_clusters"] == tab["n_questions"]).all()
+    assert (tab["n_subtasks"] == n_sub).all()
+    # A scale where every question has the same normalized value stays zero_variance.
+    assert set(tab["ci_status"]) <= {"ok", "zero_variance"} and (tab["ci_status"] == "ok").any()
+    pd.testing.assert_frame_equal(
+        tab, table4.build_table(df, n_boot=50, seed=0, cluster="question"))
+
+
+def test_studentized_keeps_subtask_clusters_at_three_subtasks():
+    tab = table4.build_table(make_records(n_q=12, n_sub=3), n_boot=50, seed=0)
+    assert (tab["cluster_unit"] == "subtask").all() and (tab["n_clusters"] == 3).all()
+
+
+@pytest.mark.parametrize("method", ["normal_cluster", "t_cluster"])
+def test_other_methods_do_not_change_the_cluster_unit(method):
+    tab = table4.build_table(make_records(n_q=12, n_sub=2), ci_method=method)
+    assert (tab["cluster_unit"] == "subtask").all() and (tab["n_clusters"] == 2).all()
+
+
+def test_cluster_unit_is_chosen_per_group_over_usable_questions():
+    many = make_records(n_q=12, n_sub=4)
+    few = make_records(n_q=12, n_sub=1)
+    few["benchmark"] = "b1"
+    # Only two of the four subtasks stay usable for necessity in b2.
+    partial = make_records(n_q=12, n_sub=4)
+    partial["benchmark"] = "b2"
+    partial.loc[partial.subtask.isin(["t2", "t3"]), "necessity"] = 0.3
+    tab = table4.build_table(pd.concat([many, few, partial]), n_boot=50, seed=0)
+    units = tab.groupby(["benchmark", "measure"])["cluster_unit"].agg(set).to_dict()
+    assert units == {("b0", "necessity"): {"subtask"}, ("b0", "robustness"): {"subtask"},
+                     ("b1", "necessity"): {"question"}, ("b1", "robustness"): {"question"},
+                     ("b2", "necessity"): {"question"}, ("b2", "robustness"): {"subtask"}}
+
+
+def test_cluster_unit_is_the_same_at_every_scale_of_a_group():
+    df = make_records(n_q=12, n_sub=4)
+    # The largest scale sees two subtasks only; the group as a whole has four.
+    df = df[~((df.scale_b == 16.0) & df.subtask.isin(["t2", "t3"]))]
+    nec = table4.build_table(df, n_boot=50, seed=0).query("measure == 'necessity'")
+    assert (nec["cluster_unit"] == "subtask").all()
+    assert nec.set_index("scale_b").loc[16.0, "ci_status"] == "too_few_clusters"
+
+
+def test_markdown_shows_cluster_unit_per_row_and_warns_of_instability():
+    few = make_records(n_q=12, n_sub=1)
+    few["benchmark"] = "b1"
+    tab = table4.build_table(pd.concat([make_records(n_q=12, n_sub=4), few]), n_boot=20, seed=0)
+    md = table4.render_markdown(tab, 99.0)
+    assert "unstable" in md and "| cluster unit |" in md
+    rows = [line.split("|") for line in md.splitlines() if line.startswith("| fam |")]
+    assert {(r[2].strip(), r[11].strip()) for r in rows} == {("b0", "subtask"), ("b1", "question")}

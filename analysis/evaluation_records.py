@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+
+import measures
 from analysis.jsonutil import dumps_strict, read_jsonl_counted
 
 
@@ -24,6 +26,28 @@ def load_jsonl(path, skipped=None):
         if row.get('run_config') and not Path(row['run_config']).is_absolute():
             row['run_config']=str((source.parent/row['run_config']).resolve())
     return rows
+
+
+def _measurement_coverage(measurement):
+    """All labels observed (multiple choice) / every gold position in the top-k (open-ended);
+    None when the measurement does not hold the information."""
+    if not measurement:
+        return None
+    if 'distribution' in measurement:
+        return measures.labels_complete(measurement.get('n_missing'))
+    positions = measurement.get('positions') or []
+    if not positions or any('gold_token' not in p or 'distribution' not in p for p in positions):
+        return None
+    return all(p['gold_token'] in p['distribution'] for p in positions)
+
+
+def record_coverage(record, perturbed=None):
+    """Coverage over the contexts behind one observation: direct, intact and every mask probe
+    (or the ``perturbed`` measurements given)."""
+    if perturbed is None:
+        perturbed = [p.get('measurement') for p in record.get('probes') or []]
+    contexts = [record.get('direct'), record.get('intact'), *(perturbed or [None])]
+    return measures.combine_coverage(_measurement_coverage(m) for m in contexts)
 
 
 def convert(records, validation_draw=None, open_features=None):
@@ -51,6 +75,7 @@ def convert(records, validation_draw=None, open_features=None):
         base = {c: record[c] for c in ('model','family','benchmark','question_id','scale_b',
             'necessity','robustness','logp_gold_q','logp_gold_intact','log_trace_len',
             'correct_intact','correct_qonly','agree_rate')}
+        base.update(complete_coverage=record_coverage(record))
         base.update(subtask=record.get('subtask'), leakage=record.get('leakage'),
                     necessity_without_last_step=record.get('necessity_without_last_step'),
                     last_step_defined=record.get('last_step_defined'))
@@ -114,7 +139,8 @@ def intervention_tables(records):
                 penalties.append(penalty)
             row = dict({k:record.get(k) for k in keys},
                 robustness=-sum(penalties)/len(penalties),  # edits is non-empty here; emptied draws are retained
-                intervention=name,n_edit_draws=len(edits),n_full_edit_draws=n_full)
+                intervention=name,n_edit_draws=len(edits),n_full_edit_draws=n_full,
+                complete_coverage=record_coverage(record,[edit[name]['measurement'] for edit in edits]))
             if name == 'delete':
                 row.update(n_delete_empties_trace=n_empties,delete_empties_trace=n_empties>0)
             tables[name].append(row)

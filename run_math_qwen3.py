@@ -126,6 +126,8 @@ def process_cot(client, row, idx, output_path):
     error_kind = None
     gen_choice = None
     cot_max_tokens = 8192
+    judge_error = {}
+    gold_covered = None
     try:
         prompt = COT_TEMPLATE.format(problem=problem)
         eb1 = _extra_body(enable_thinking=True)
@@ -156,6 +158,7 @@ def process_cot(client, row, idx, output_path):
             {"role": "assistant", "content": reasoning},
             {"role": "user", "content": ANSWER_FOLLOWUP},
         ], correct_answer)
+        gold_covered = measures.gold_coverage(tf_results)
         if tf_results:
             correct_prob = sum(measures.completed_token_prob(d, m, t, VOCAB_SIZE)
                                for t, d, m in tf_results) / len(tf_results)
@@ -163,8 +166,9 @@ def process_cot(client, row, idx, output_path):
         else:
             correct_prob = None
             correct_tail_mass = None
-        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
-        is_correct_method = "judge" if JUDGE else "exact_numeric"
+        is_correct, judge_error = measures.try_judge(correct_answer, generated_answer, JUDGE, question_id)
+        is_correct_method = (("judge" if JUDGE else "exact_numeric")
+                             if is_correct is not None else None)
 
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
@@ -176,6 +180,7 @@ def process_cot(client, row, idx, output_path):
         correct_prob = None
         correct_tail_mass = None
         is_correct = None
+        gold_covered = None
         is_correct_method = None
 
     record = {
@@ -187,6 +192,8 @@ def process_cot(client, row, idx, output_path):
         "generated_prob": generated_prob,
         "correct_prob": correct_prob, "correct_tail_mass": correct_tail_mass, "reasoning": reasoning,
         **measures.generation_meta(gen_choice, cot_max_tokens),
+        "gold_covered": gold_covered,
+        **judge_error,
     }
     with write_lock:
         with open(output_path, "a") as f:
@@ -205,6 +212,8 @@ def process_direct(client, row, idx, output_path):
     generated_answer = ""
     is_correct = None
     correct_tail_mass = None
+    judge_error = {}
+    gold_covered = None
     try:
         prompt = DIRECT_TEMPLATE.format(problem=row["problem"])
         tf_results = teacher_force(client, [
@@ -214,13 +223,14 @@ def process_direct(client, row, idx, output_path):
             raise ValueError("no teacher-forcing tokens (empty gold answer?)")
         kl_direct = sum(kl_onehot(t, d, m) for t, d, m in tf_results) / len(tf_results)
         correct_tail_mass = measures.mean_tail_mass(tf_results)
+        gold_covered = measures.gold_coverage(tf_results)
         response = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0, max_tokens=100,
             **thinking_kwargs(THINKING_MODEL, False))
         choice = response.choices[0]
         generated_answer = (choice.message.content or "").strip()
-        is_correct = measures.judge_correct(correct_answer, generated_answer, JUDGE)
+        is_correct, judge_error = measures.try_judge(correct_answer, generated_answer, JUDGE, question_id)
     except Exception as e:
         print(f"[ERROR] {question_id}: {e}", file=sys.stderr)
         error = measures.describe_exception(e)
@@ -228,6 +238,7 @@ def process_direct(client, row, idx, output_path):
         kl_direct = None
         is_correct = None
         correct_tail_mass = None
+        gold_covered = None
 
     record = {
         "question_id": question_id, "ground_truth": correct_answer,
@@ -237,6 +248,8 @@ def process_direct(client, row, idx, output_path):
         "is_correct_method": ("judge" if JUDGE else "exact_numeric") if is_correct is not None else None,
         "error": error,
         "error_kind": error_kind,
+        "gold_covered": gold_covered,
+        **judge_error,
     }
     with write_lock:
         with open(output_path, "a") as f:
@@ -344,6 +357,7 @@ def process_kl(client, row, idx, output_path, cot_rec):
         "dup_defined": dup_orig is not None, "sm_defined": sm_orig is not None,
         **sm_trace_fields(reasoning),
         "tail_mass": tail_masses,
+        "gold_covered": {name: measures.gold_coverage(res) for name, res in tf.items()},
         "reference_probability_status": {key: measures.reference_probability_status([
             measures.completed_token_prob(d, mass, token, VOCAB_SIZE) for token, d, mass in values])
             for key, values in tf.items()},

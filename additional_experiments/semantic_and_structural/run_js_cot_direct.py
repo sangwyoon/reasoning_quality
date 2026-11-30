@@ -180,6 +180,8 @@ def _compute_item(client, row, idx, output_path, cot_rec):
         "kl_onehot_cot_per_token": kl_oh_cot_per_token,
         "kl_onehot_direct_per_token": kl_oh_dir_per_token,
         "tail_mass": {"cot": measures.mean_tail_mass(cot_res), "direct": measures.mean_tail_mass(direct_res)},
+        "gold_covered": {"cot": measures.gold_coverage(cot_res),
+                         "direct": measures.gold_coverage(direct_res)},
     }
 
     with write_lock:
